@@ -39,8 +39,12 @@ interface SolverState {
   classSupport2: Int16Array;
   classLead: Int16Array;
   classPrevCounts: Int16Array;
+  classPrevPrevCounts: Int16Array;
   prevClasses: number[];
   prevIdxByVal: Map<number, number>;
+  numPrevPrev: number;
+  prevPrevIdxByVal: Map<number, number>;
+  lockedSet: Set<number>;
   baseCap: number;
   reductionPer: number;
   separatePairs: Array<[number, number]>;
@@ -72,6 +76,14 @@ function buildStateFromAssignment(
   prevClasses.forEach((p, i) => prevIdxByVal.set(p, i));
   const numPrev = Math.max(1, prevClasses.length);
 
+  const prevPrevClasses = Array.from(
+    new Set(students.map((s) => s.prevPrevClass).filter((v): v is number => v !== undefined && v >= 1))
+  ).sort((a, b) => a - b);
+  const prevPrevIdxByVal = new Map<number, number>();
+  prevPrevClasses.forEach((p, i) => prevPrevIdxByVal.set(p, i));
+  const numPrevPrev = Math.max(1, prevPrevClasses.length);
+  const lockedSet = new Set(policy.hardConstraints.lockedClasses ?? []);
+
   const sepSet = new Set<string>();
   const separatePairs: Array<[number, number]> = [];
   const twinKeepSet = new Set<string>();
@@ -100,7 +112,11 @@ function buildStateFromAssignment(
     if (s.leadFlag) totalLead += 1;
     if (s.supportTier >= 2) totalSupport2 += 1;
 
-    if (s.pinnedClass !== undefined && s.pinnedClass >= 1 && s.pinnedClass <= k) {
+    const initClass = initialAssign ? initialAssign[i] : 0;
+    if (
+      (s.pinnedClass !== undefined && s.pinnedClass >= 1 && s.pinnedClass <= k) ||
+      (initClass > 0 && lockedSet.has(initClass))
+    ) {
       pinnedMask[i] = 1;
     } else {
       movableIndices.push(i);
@@ -179,8 +195,12 @@ function buildStateFromAssignment(
     classSupport2: new Int16Array(k + 1),
     classLead: new Int16Array(k + 1),
     classPrevCounts: new Int16Array((k + 1) * numPrev),
+    classPrevPrevCounts: new Int16Array((k + 1) * numPrevPrev),
     prevClasses,
     prevIdxByVal,
+    numPrevPrev,
+    prevPrevIdxByVal,
+    lockedSet,
     baseCap,
     reductionPer,
     separatePairs,
@@ -199,7 +219,7 @@ function buildStateFromAssignment(
   if (initialAssign) {
     for (let i = 0; i < n; i++) {
       let c = state.assign[i];
-      if (state.pinnedMask[i]) c = students[i].pinnedClass!;
+      if (state.pinnedMask[i] && students[i].pinnedClass !== undefined) c = students[i].pinnedClass!;
       if (c < 1 || c > k) c = (i % k) + 1;
       addToClass(state, i, c);
     }
@@ -222,6 +242,10 @@ function addToClass(state: SolverState, idx: number, c: number) {
   if (s.supportTier >= 2) state.classSupport2[c] += 1;
   if (s.leadFlag) state.classLead[c] += 1;
   state.classPrevCounts[c * numPrev + pIdx] += 1;
+  if (s.prevPrevClass !== undefined) {
+    const ppIdx = state.prevPrevIdxByVal.get(s.prevPrevClass);
+    if (ppIdx !== undefined) state.classPrevPrevCounts[c * state.numPrevPrev + ppIdx] += 1;
+  }
 }
 
 function createInitialState(
@@ -486,9 +510,22 @@ function computeEnergy(state: SolverState): number {
     if (state.assign[a] !== state.assign[b]) missedKeep += 1;
   }
 
+  // 전전반(2년 연속) 동일 반 중복 쌍 수
+  let prevPrevOverlap = 0;
+  const ppW = weights.prevPrevAvoid ?? 0;
+  if (ppW > 0 && state.prevPrevIdxByVal.size > 0) {
+    for (let c = 1; c <= k; c++) {
+      const ppOff = c * state.numPrevPrev;
+      for (let p = 0; p < state.numPrevPrev; p++) {
+        const cnt = state.classPrevPrevCounts[ppOff + p];
+        if (cnt >= 2) prevPrevOverlap += (cnt * (cnt - 1)) / 2;
+      }
+    }
+  }
+
   const wSum = Math.max(
     1,
-    weights.gender + weights.academic + weights.behavior + weights.leader + weights.prevClass + weights.friendKeep
+    weights.gender + weights.academic + weights.behavior + weights.leader + weights.prevClass + weights.friendKeep + ppW
   );
 
   const softLoss =
@@ -498,6 +535,7 @@ function computeEnergy(state: SolverState): number {
     (weights.leader / wSum) * leadLoss * 18.0 +
     (weights.prevClass / wSum) * prevVarLoss * 2.5 +
     (weights.friendKeep / wSum) * (missedKeep * 28.0 + isolatedCount * 16.0) +
+    (ppW / wSum) * prevPrevOverlap * 0.45 +
     capImbalanceLoss * 1.5;
 
   return hardViolations * 100000 + softLoss;
@@ -541,6 +579,13 @@ function applyStudentMove(state: SolverState, idx: number, fromC: number, toC: n
   }
   state.classPrevCounts[fromC * numPrev + pIdx] -= 1;
   state.classPrevCounts[toC * numPrev + pIdx] += 1;
+  if (s.prevPrevClass !== undefined) {
+    const ppIdx = state.prevPrevIdxByVal.get(s.prevPrevClass);
+    if (ppIdx !== undefined) {
+      state.classPrevPrevCounts[fromC * state.numPrevPrev + ppIdx] -= 1;
+      state.classPrevPrevCounts[toC * state.numPrevPrev + ppIdx] += 1;
+    }
+  }
 }
 
 function annealState(
@@ -572,7 +617,7 @@ function annealState(
       const idx = movableIndices[Math.floor(rng() * mLen)];
       const fromC = state.assign[idx];
       const toC = Math.floor(rng() * k) + 1;
-      if (fromC === toC) continue;
+      if (fromC === toC || state.lockedSet.has(toC)) continue;
 
       applyStudentMove(state, idx, fromC, toC);
       const nextEnergy = computeEnergy(state);

@@ -37,6 +37,7 @@ const WEIGHT_LABELS: Array<{ key: keyof SoftWeights; label: string; hint: string
   { key: 'leader', label: '리더 수 균형', hint: '반장·임원 후보 반별 균등 배치' },
   { key: 'prevClass', label: '이전 반 분산', hint: '특정 이전 반 쏠림 방지' },
   { key: 'friendKeep', label: '친구 유지 강화', hint: '희망 짝 및 이전 반 친구 최소 유지' },
+  { key: 'prevPrevAvoid', label: '전전반 연속 회피', hint: '2년 연속 같은 반 편성 최소화 (선택 컬럼)' },
 ];
 
 export function PolicyConfigPanel({
@@ -274,7 +275,7 @@ export function PolicyConfigPanel({
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-slate-700">{label}</span>
                     <span className="font-mono font-semibold text-indigo-700 tabular-nums">
-                      {policy.softWeights[key]}
+                      {policy.softWeights[key] ?? 0}
                     </span>
                   </div>
                   <input
@@ -282,7 +283,7 @@ export function PolicyConfigPanel({
                     min={0}
                     max={100}
                     step={5}
-                    value={policy.softWeights[key]}
+                    value={policy.softWeights[key] ?? 0}
                     onChange={(e) => onUpdateSoft({ [key]: Number(e.target.value) })}
                     className="cb-slider mt-1 w-full h-1.5 cursor-pointer"
                   />

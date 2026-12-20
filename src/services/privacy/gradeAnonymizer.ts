@@ -14,6 +14,7 @@ import type {
 
 export const HEADER_ALIASES: Record<CanonicalColumnField, string[]> = {
   prevClass: ['이전반', '기존반', '현재반', '반', '학급', 'prevclass', 'prev_class', 'class'],
+  prevPrevClass: ['전전반', '작년반', '전학년반', '2년전반', 'prevprevclass', 'prev_prev_class', 'lastyearclass'],
   prevNo: ['번호', '이전번호', '학번', '출석번호', 'prevno', 'prev_no', 'no', 'number'],
   name: ['성명', '이름', '학생명', 'name', 'student_name'],
   gender: ['성별', '남여', 'gender', 'sex'],
@@ -205,6 +206,7 @@ export function decodeCsvBuffer(buffer: ArrayBuffer): { text: string; encoding: 
 
 export interface RawStudentRow {
   prevClass: number;
+  prevPrevClass?: number;
   prevNo: number;
   name: string;
   gender: Gender;
@@ -283,6 +285,7 @@ export function anonymizeStudentRows(
       leadFlag: row.leadFlag,
       separateWith: [],
       keepWith: [],
+      ...(row.prevPrevClass && row.prevPrevClass >= 1 ? { prevPrevClass: row.prevPrevClass } : {}),
       ...(row.pinnedClass && row.pinnedClass >= 1 ? { pinnedClass: row.pinnedClass } : {}),
       ...(row.excludedClasses && row.excludedClasses.length > 0
         ? { excludedClasses: row.excludedClasses }
@@ -445,11 +448,13 @@ export function buildImportResultFromMappedRows(
       const prevNoRaw = getCell(row, 'prevNo');
       if (!name && !prevNoRaw) return null;
 
+      const prevPrevNum = Number(getCell(row, 'prevPrevClass').replace(/[^0-9]/g, ''));
       const pinNum = Number(getCell(row, 'pinnedClass').replace(/[^0-9]/g, ''));
       const excluded = parseClassList(getCell(row, 'excludedClasses'));
 
       return {
         prevClass: Number(prevClassRaw.replace(/[^0-9]/g, '')) || 1,
+        prevPrevClass: prevPrevNum >= 1 ? prevPrevNum : undefined,
         prevNo: Number(prevNoRaw.replace(/[^0-9]/g, '')) || idx + 1,
         name: name || `학생${idx + 1}`,
         gender: parseGender(getCell(row, 'gender')),

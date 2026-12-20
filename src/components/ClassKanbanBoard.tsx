@@ -5,6 +5,7 @@ import {
   Ban,
   Crown,
   HeartHandshake,
+  Lock,
   Pin,
   Search,
   Settings2,
@@ -12,17 +13,22 @@ import {
   Sparkles,
   Truck,
   Undo2,
+  Unlock,
   Users,
 } from 'lucide-react';
 import { buildViolatingStudentMap } from '../services/solver/balanceVerifier';
+import { recommendSwapsForStudent } from '../services/solver/swapRecommender';
 import type {
   AnonymizedStudent,
   GradeAssignmentPlan,
+  GradePolicy,
   LocalGradeRoster,
 } from '../types/classBalance';
 
 interface ClassKanbanBoardProps {
   plan: GradeAssignmentPlan;
+  allStudents: AnonymizedStudent[];
+  policy: GradePolicy;
   studentMap: Map<string, AnonymizedStudent>;
   roster: LocalGradeRoster;
   showRealNames: boolean;
@@ -34,6 +40,7 @@ interface ClassKanbanBoardProps {
   onSwapStudents: (anonIdA: string, anonIdB: string, source: 'DRAG' | 'CLICK') => void;
   onMoveStudent: (anonId: string, targetClassNo: number) => void;
   onUndo: () => void;
+  onToggleLockClass: (classNo: number) => void;
   onEditStudentConstraints: (anonId: string) => void;
 }
 
@@ -62,6 +69,8 @@ const FILTER_OPTIONS: Array<{ key: ChipFilter; label: string }> = [
 
 export function ClassKanbanBoard({
   plan,
+  allStudents,
+  policy,
   studentMap,
   roster,
   showRealNames,
@@ -73,6 +82,7 @@ export function ClassKanbanBoard({
   onSwapStudents,
   onMoveStudent,
   onUndo,
+  onToggleLockClass,
   onEditStudentConstraints,
 }: ClassKanbanBoardProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -120,6 +130,30 @@ export function ClassKanbanBoard({
   }, [selectedId, studentMap]);
 
   const highlightSet = useMemo(() => new Set(highlightedAnonIds), [highlightedAnonIds]);
+  const lockedSet = useMemo(
+    () => new Set(policy.hardConstraints.lockedClasses ?? []),
+    [policy.hardConstraints.lockedClasses]
+  );
+
+  // 선택된 학생에 대한 Top-5 스마트 스왑 추천
+  const recommendations = useMemo(() => {
+    if (!selectedId) return [];
+    return recommendSwapsForStudent(plan, selectedId, allStudents, policy, 5);
+  }, [allStudents, plan, policy, selectedId]);
+
+  const recPartnerMap = useMemo(() => {
+    const map = new Map<string, { deltaScore: number; deltaV: number; reasons: string[] }>();
+    for (const r of recommendations) {
+      if (r.kind === 'SWAP' && r.partnerAnonId) {
+        map.set(r.partnerAnonId, {
+          deltaScore: r.deltaBalanceScore,
+          deltaV: r.deltaViolations,
+          reasons: r.reasons,
+        });
+      }
+    }
+    return map;
+  }, [recommendations]);
 
   const matchesFilter = (s: AnonymizedStudent): boolean => {
     if (searchQuery.trim()) {
@@ -350,12 +384,14 @@ export function ClassKanbanBoard({
             });
 
             const overCap = stat.totalCount > stat.effectiveCapacity;
+            const isLocked = lockedSet.has(stat.classNo);
             const hasColViolation = stat.violationCount > 0 || overCap;
 
             return (
               <div
                 key={stat.classNo}
                 onDragOver={(e) => {
+                  if (isLocked) return;
                   e.preventDefault();
                   setDragOverClass(stat.classNo);
                 }}
@@ -366,6 +402,7 @@ export function ClassKanbanBoard({
                   e.preventDefault();
                   setDragOverClass(null);
                   setDragOverChipId(null);
+                  if (isLocked) return;
                   const droppedId = e.dataTransfer.getData('text/plain') || draggingId;
                   if (droppedId) {
                     onMoveStudent(droppedId, stat.classNo);
@@ -374,19 +411,42 @@ export function ClassKanbanBoard({
                 }}
                 className={`${mobileClassTab === 'ALL' ? 'w-[220px] shrink-0' : 'w-full'} rounded-2xl border bg-white transition flex flex-col max-h-[540px] ${
                   dragOverClass === stat.classNo ? 'kanban-drop-active' : ''
-                } ${hasColViolation ? 'border-rose-300 shadow-xs' : 'border-slate-200'}`}
+                } ${
+                  hasColViolation
+                    ? 'border-rose-300 shadow-xs'
+                    : isLocked
+                      ? 'border-amber-300 ring-1 ring-amber-200'
+                      : 'border-slate-200'
+                }`}
               >
                 <div
                   className={`p-3 border-b rounded-t-2xl ${
-                    hasColViolation ? 'bg-rose-50/90 border-rose-200' : 'bg-slate-50/80 border-slate-100'
+                    hasColViolation
+                      ? 'bg-rose-50/90 border-rose-200'
+                      : isLocked
+                        ? 'bg-amber-50/80 border-amber-200'
+                        : 'bg-slate-50/80 border-slate-100'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-1">
                     <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                       {stat.classNo}반
+                      <button
+                        type="button"
+                        onClick={() => onToggleLockClass(stat.classNo)}
+                        aria-label={`${stat.classNo}반 ${isLocked ? '잠금 해제' : '잠금'}`}
+                        title={isLocked ? '잠금 해제 (재최적화 허용)' : '반 잠금 (재최적화/수선 시 변경 금지)'}
+                        className={`rounded p-0.5 transition ${
+                          isLocked
+                            ? 'bg-amber-200 text-amber-900'
+                            : 'text-slate-400 hover:bg-slate-200 hover:text-slate-700'
+                        }`}
+                      >
+                        {isLocked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                      </button>
                       {stat.reductionApplied > 0 && (
-                        <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800">
-                          -{stat.reductionApplied}감축
+                        <span className="rounded bg-teal-100 px-1 py-0.5 text-[10px] font-semibold text-teal-800">
+                          -{stat.reductionApplied}
                         </span>
                       )}
                     </h3>
@@ -404,7 +464,7 @@ export function ClassKanbanBoard({
                     <span>학력 {stat.academicMean.toFixed(1)}</span>
                     <span>지{stat.behaviorSum} · 리{stat.leaderCount}</span>
                   </div>
-                  {selectedStudent && !ids.includes(selectedStudent.anonId) && (
+                  {selectedStudent && !ids.includes(selectedStudent.anonId) && !isLocked && (
                     <button
                       type="button"
                       onClick={() => {
@@ -428,6 +488,7 @@ export function ClassKanbanBoard({
                     const isSepPeer = selectedRelation.sep.has(student.anonId);
                     const isKeepPeer = selectedRelation.keep.has(student.anonId);
                     const isHighlighted = highlightSet.has(student.anonId);
+                    const recInfo = recPartnerMap.get(student.anonId);
                     const isDragging = draggingId === student.anonId;
                     const isDropTarget =
                       dragOverChipId === student.anonId && draggingId !== student.anonId;
@@ -489,7 +550,9 @@ export function ClassKanbanBoard({
                                 ? 'border-indigo-500 bg-indigo-50 border-dashed ring-2 ring-indigo-200'
                                 : isHighlighted
                                   ? 'border-rose-400 bg-rose-50/70 ring-2 ring-rose-200'
-                                  : isSepPeer
+                                  : recInfo
+                                    ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-300'
+                                    : isSepPeer
                                     ? 'border-amber-400 bg-amber-50/80'
                                     : isKeepPeer
                                       ? 'border-indigo-300 bg-indigo-50/50'
@@ -579,6 +642,16 @@ export function ClassKanbanBoard({
                             {student.supportTier === 2 && (
                               <span className="rounded bg-teal-100 px-1 text-[9px] font-semibold text-teal-800">
                                 특수
+                              </span>
+                            )}
+                            {recInfo && (
+                              <span
+                                className="rounded bg-emerald-600 px-1 text-[9px] font-bold text-white"
+                                title={recInfo.reasons.join(' · ')}
+                              >
+                                {recInfo.deltaV < 0
+                                  ? `해소${Math.abs(recInfo.deltaV)}`
+                                  : `${recInfo.deltaScore >= 0 ? '+' : ''}${recInfo.deltaScore.toFixed(1)}`}
                               </span>
                             )}
                           </div>

@@ -11,6 +11,10 @@ import {
 } from '../services/privacy/gradeAnonymizer';
 import { buildVerifiedPlan, verifyClassAssignment } from '../services/solver/balanceVerifier';
 import {
+  assignNewTransferIn,
+  rebalanceAfterTransferOut,
+} from '../services/solver/incrementalUpdater';
+import {
   repairAssignmentLocally,
   solveClassBalanceLocally,
   type SolverProgressEvent,
@@ -75,6 +79,7 @@ function createDefaultPolicy(): GradePolicy {
       minPrevClassmates: 2,
       twinGroupOverrides: {},
       balanceAcademicTiers: true,
+      lockedClasses: [],
     },
     softWeights: {
       gender: 85,
@@ -83,6 +88,7 @@ function createDefaultPolicy(): GradePolicy {
       leader: 75,
       prevClass: 55,
       friendKeep: 65,
+      prevPrevAvoid: 40,
     },
     parsedSummaryLines: [
       '동명이인 전원 다른 반 분리 (Hard)',
@@ -422,6 +428,119 @@ export function useClassBalance() {
       });
     },
     [reverifyAll, students]
+  );
+
+  const toggleLockClass = useCallback((classNo: number) => {
+    setPolicy((prev) => {
+      const current = new Set(prev.hardConstraints.lockedClasses ?? []);
+      const locking = !current.has(classNo);
+      if (locking) current.add(classNo);
+      else current.delete(classNo);
+      setLastSwapToast(locking ? `${classNo}반이 잠금(Freeze)되었습니다. 재최적화 시 보호됩니다.` : `${classNo}반 잠금이 해제되었습니다.`);
+      return {
+        ...prev,
+        hardConstraints: {
+          ...prev.hardConstraints,
+          lockedClasses: Array.from(current).sort((a, b) => a - b),
+        },
+      };
+    });
+  }, []);
+
+  const applyMergedSpreadsheet = useCallback(
+    (merged: RawSpreadsheetData) => {
+      const preset = loadColumnMappingPreset();
+      const detected = autoDetectColumnMapping(merged.headers, preset);
+      if (!detected.name && !detected.prevNo) {
+        setPendingFile(null);
+        setPendingSpreadsheet(merged);
+        setPendingMapping(detected);
+        setMappingModalOpen(true);
+        return;
+      }
+      const result = buildImportResultFromMappedRows(merged.rows, detected, merged.detectedEncoding);
+      applyImportedResult(result, merged.fileName, merged.fileType);
+    },
+    [applyImportedResult]
+  );
+
+  // 2월 말 신규 전입생 1명 최소 영향 자동 배치
+  const addTransferInStudent = useCallback(
+    (input: { name: string; gender: 'M' | 'F'; academicScore: number; behaviorWeight: 0 | 1 | 2 | 3; supportTier: 0 | 1 | 2; leadFlag: boolean }) => {
+      if (!activePlan) return;
+      const nextNum = students.length + 1;
+      const anonId = `S${String(nextNum).padStart(3, '0')}`;
+      const tier: 1 | 2 | 3 | 4 | 5 =
+        input.academicScore >= 90 ? 5 : input.academicScore >= 80 ? 4 : input.academicScore >= 70 ? 3 : input.academicScore >= 60 ? 2 : 1;
+      const newStudent: AnonymizedStudent = {
+        anonId,
+        prevClass: 0,
+        gender: input.gender,
+        academicScore: input.academicScore,
+        academicTier: tier,
+        behaviorWeight: input.behaviorWeight,
+        supportTier: input.supportTier,
+        leadFlag: input.leadFlag,
+        separateWith: [],
+        keepWith: [],
+      };
+      const res = assignNewTransferIn(activePlan, students, newStudent, policy);
+      const nextStudents = [...students, newStudent];
+      setStudents(nextStudents);
+      setRoster((prev) => ({
+        ...prev,
+        [anonId]: {
+          anonId,
+          name: input.name.trim() || `전입생${nextNum}`,
+          prevClass: 0,
+          prevNo: 0,
+          localNote: '신규 전입생',
+        },
+      }));
+      const updated = buildVerifiedPlan({
+        ...activePlan,
+        classAssignments: res.classAssignments,
+        students: nextStudents,
+        policy,
+      });
+      setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
+      appendAudit({
+        planId: activePlan.planId,
+        source: 'MOVE',
+        anonIds: [anonId],
+        summary: `전입생 ${input.name.trim() || anonId} → 신설 ${res.recommendedClassNo}반 자동 배정`,
+        reason: '신규 전입 최소 영향 배치',
+      });
+      setLastSwapToast(`전입생 ${input.name.trim() || anonId} → ${res.recommendedClassNo}반 추천 배정 (위반 ${res.newViolations}건 · 균형 ${res.newBalanceScore})`);
+    },
+    [activePlan, appendAudit, policy, students]
+  );
+
+  // 전출 확정 학생 제거 + 최소 이동 균형 회복
+  const confirmTransferOutStudent = useCallback(
+    (anonId: string) => {
+      if (!activePlan) return;
+      const res = rebalanceAfterTransferOut(activePlan, students, anonId, policy);
+      const remaining = students.filter((s) => s.anonId !== anonId);
+      setStudents(remaining);
+      const updated = buildVerifiedPlan({
+        ...activePlan,
+        classAssignments: res.classAssignments,
+        students: remaining,
+        policy,
+      });
+      setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
+      const nm = roster[anonId]?.name ?? anonId;
+      appendAudit({
+        planId: activePlan.planId,
+        source: 'MOVE',
+        anonIds: [anonId],
+        summary: `전출 확정 제외: ${nm}(${res.removedFromClass}반)${res.movedStudents.length > 0 ? ` · 균형 이동 ${res.movedStudents.length}명` : ''}`,
+        reason: '전출 확정 최소 이동 재조정',
+      });
+      setLastSwapToast(`전출 확정 제외 완료: ${nm} (이동 ${res.movedStudents.length}명 · 균형 ${res.newBalanceScore})`);
+    },
+    [activePlan, appendAudit, policy, roster, students]
   );
 
   const setTwinGroupMode = useCallback(
@@ -1058,6 +1177,10 @@ export function useClassBalance() {
     updateHardConstraints,
     updateSoftWeights,
     setTwinGroupMode,
+    toggleLockClass,
+    applyMergedSpreadsheet,
+    addTransferInStudent,
+    confirmTransferOutStudent,
     updateStudentConstraint,
     toggleSeparatePair,
     toggleKeepPair,

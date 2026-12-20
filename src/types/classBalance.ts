@@ -14,6 +14,8 @@ export type NumberingMode = 'INTEGRATED' | 'GENDER_SPLIT';
 
 export type ApiKeyStorageScope = 'SESSION' | 'LOCAL';
 
+export type NameMaskMode = 'MIDDLE' | 'TRAILING' | 'NONE';
+
 export type ViolationType =
   | 'HOMONYM_SAME_CLASS'
   | 'SEPARATE_PAIR_SAME_CLASS'
@@ -30,6 +32,8 @@ export interface AnonymizedStudent {
   anonId: string;
   /** 이전 반 번호 (1부터 시작) */
   prevClass: number;
+  /** 전전학년 반 번호 (선택: 2년 연속 같은 반 회피 Soft 가중치용) */
+  prevPrevClass?: number;
   /** 성별 */
   gender: Gender;
   /** 학력 표준화 점수 (0~100) */
@@ -93,6 +97,7 @@ export interface SoftWeights {
   leader: number; // 리더 수 균형 가중치 (0~100)
   prevClass: number; // 이전 반 분산 균형 가중치 (0~100)
   friendKeep: number; // 이전 반 친구 최소 유지 / 희망짝 가중치 (0~100)
+  prevPrevAvoid?: number; // 전전반(2년 연속 같은 반) 회피 가중치 (0~100)
 }
 
 export interface HardConstraints {
@@ -111,6 +116,8 @@ export interface HardConstraints {
   twinGroupOverrides?: Record<string, TwinGroupMode>;
   /** 학력 5단계 구간(상/중/하) 반별 분포 균등화 반영 여부 */
   balanceAcademicTiers?: boolean;
+  /** 협의 완료되어 재최적화/수선 시 변경 금지된 확정 반 번호 목록 */
+  lockedClasses?: number[];
 }
 
 export interface GradePolicy {
@@ -184,6 +191,8 @@ export interface GlobalSpreadMetrics {
   totalIsolatedStudents: number;
   keptPairSuccessCount: number;
   keptPairTotalCount: number;
+  /** 전전반(2년 연속) 동일 반 중복 쌍 수 */
+  prevPrevOverlapCount?: number;
   globalBalanceScore: number; // 0~100
 }
 
@@ -255,6 +264,7 @@ export interface RawSpreadsheetData {
 
 export type CanonicalColumnField =
   | 'prevClass'
+  | 'prevPrevClass'
   | 'prevNo'
   | 'name'
   | 'gender'
@@ -269,5 +279,35 @@ export type CanonicalColumnField =
   | 'excludedClasses'
   | 'transferOut'
   | 'localNote';
+
+export interface CrossBiasAlert {
+  id: string;
+  classNo: number;
+  dimension: 'GENDER_BEHAVIOR' | 'GENDER_ACADEMIC' | 'LEADER_BEHAVIOR';
+  severity: 'WARN' | 'INFO';
+  message: string;
+  detail: string;
+}
+
+export interface SwapRecommendation {
+  kind: 'SWAP' | 'MOVE';
+  targetClassNo: number;
+  partnerAnonId?: string;
+  deltaViolations: number;
+  deltaBalanceScore: number;
+  newViolations: number;
+  newBalanceScore: number;
+  reasons: string[];
+}
+
+export interface TeacherLotteryResult {
+  drawnAt: string;
+  seedHash: string;
+  assignments: Array<{
+    groupLabel: string; // 블라인드 A, B, C...
+    classNo: number;
+    teacherName: string;
+  }>;
+}
 
 export type ColumnMapping = Partial<Record<CanonicalColumnField, string>>;

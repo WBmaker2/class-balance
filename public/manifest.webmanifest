@@ -1,0 +1,10 @@
+{
+  "name": "ClassBalance — 학년말 진급 반 편성 시뮬레이터",
+  "short_name": "ClassBalance",
+  "description": "Zero-PII 브라우저 로컬 익명화 기반 학년말 진급 반 편성 다목적 균형 최적화 웹앱",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f8fb",
+  "theme_color": "#4f46e5",
+  "lang": "ko"
+}

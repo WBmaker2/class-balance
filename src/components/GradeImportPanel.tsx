@@ -5,6 +5,7 @@ import {
   Columns3,
   Download,
   FileSpreadsheet,
+  Layers,
   Lock,
   RefreshCw,
   ShieldCheck,
@@ -32,6 +33,7 @@ interface GradeImportPanelProps {
   zeroPiiConfirmed: boolean;
   onConfirmZeroPii: (confirmed: boolean) => void;
   onUploadFile: (file: File, forceOpenMapping?: boolean) => Promise<boolean>;
+  onOpenMultiMerge: () => void;
   onResetSample: () => void;
   onSetTwinGroupMode: (groupId: string, mode: TwinGroupMode) => void;
   showRealNames: boolean;
@@ -48,6 +50,7 @@ export function GradeImportPanel({
   zeroPiiConfirmed,
   onConfirmZeroPii,
   onUploadFile,
+  onOpenMultiMerge,
   onResetSample,
   onSetTwinGroupMode,
   showRealNames,
@@ -160,6 +163,14 @@ export function GradeImportPanel({
             >
               <FileSpreadsheet className="h-3.5 w-3.5" />
               엑셀·CSV 선택
+            </button>
+            <button
+              type="button"
+              onClick={onOpenMultiMerge}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              반별 다중 병합
             </button>
             <button
               type="button"

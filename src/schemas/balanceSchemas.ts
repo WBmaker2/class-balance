@@ -19,6 +19,7 @@ export const gradePolicyParsedSchema = z.object({
     leader: z.number().min(0).max(100),
     prevClass: z.number().min(0).max(100),
     friendKeep: z.number().min(0).max(100),
+    prevPrevAvoid: z.number().min(0).max(100).optional(),
   }),
   parsedSummaryLines: z.array(z.string()).default([]),
 });

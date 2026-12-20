@@ -69,6 +69,7 @@ export function buildSampleGradeRows(): RawStudentRow[] {
 
       rows.push({
         prevClass: c,
+        prevPrevClass: ((c + no - 1) % classCount) + 1,
         prevNo: no,
         name: nextUniqueName(gender),
         gender,

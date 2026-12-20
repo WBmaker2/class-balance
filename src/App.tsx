@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   ChevronDown,
+  Dices,
   Download,
   Eye,
   EyeOff,
@@ -16,6 +17,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Upload,
+  UserPlus,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -24,13 +26,17 @@ import { BalanceMetricsDashboard } from './components/BalanceMetricsDashboard';
 import { ClassKanbanBoard } from './components/ClassKanbanBoard';
 import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { GradeImportPanel } from './components/GradeImportPanel';
+import { MultiFileMergeModal } from './components/MultiFileMergeModal';
 import { PlanDiffModal } from './components/PlanDiffModal';
 import { PolicyConfigPanel } from './components/PolicyConfigPanel';
 import { SnapshotModal } from './components/SnapshotModal';
 import { StudentConstraintDrawer } from './components/StudentConstraintDrawer';
+import { TeacherLotteryModal } from './components/TeacherLotteryModal';
 import { useClassBalance } from './hooks/useClassBalance';
 import { downloadBalanceReportHwpx } from './services/export/balanceReportHwpxBuilder';
+import { downloadExcelWorkbook } from './services/export/excelWorkbookExporter';
 import { generatePromotionCsv, triggerTextDownload } from './services/export/promotionCsvExporter';
+import { downloadPublicNoticeHwpx } from './services/export/publicNoticeExporter';
 import { downloadTeacherNoticeHwpx } from './services/export/teacherNoticeHwpxBuilder';
 
 type WorkspaceTab = 'BOARD' | 'POLICY' | 'IMPORT';
@@ -41,6 +47,8 @@ export function App() {
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [snapshotModalOpen, setSnapshotModalOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [lotteryModalOpen, setLotteryModalOpen] = useState(false);
+  const [multiMergeOpen, setMultiMergeOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [editingStudentId, setEditingStudentId] = useState<string | null>(null);
   const [exportingHwpx, setExportingHwpx] = useState(false);
@@ -118,6 +126,62 @@ export function App() {
     } finally {
       setExportingHwpx(false);
     }
+  };
+
+  const handleExportExcelWorkbook = async () => {
+    if (!cb.activePlan) return;
+    setExportingHwpx(true);
+    setExportMenuOpen(false);
+    try {
+      const filename = await downloadExcelWorkbook({
+        plan: cb.activePlan,
+        students: cb.students,
+        roster: cb.roster,
+        policy: cb.policy,
+        exportOptions: cb.exportOptions,
+        auditLogs: cb.auditLogs,
+      });
+      cb.setLastSwapToast(`통합 엑셀 워크북(.xlsx) 생성 완료: ${filename}`);
+    } catch (err) {
+      cb.setErrorBanner(err instanceof Error ? err.message : '통합 엑셀 생성 오류');
+    } finally {
+      setExportingHwpx(false);
+    }
+  };
+
+  const handleExportPublicNotice = async () => {
+    if (!cb.activePlan) return;
+    setExportingHwpx(true);
+    setExportMenuOpen(false);
+    try {
+      const filename = await downloadPublicNoticeHwpx({
+        plan: cb.activePlan,
+        students: cb.students,
+        roster: cb.roster,
+        policy: cb.policy,
+        exportOptions: cb.exportOptions,
+        maskMode: 'MIDDLE',
+      });
+      cb.setLastSwapToast(`신학기 발표 공고표(.hwpx · 가운데 마스킹) 생성 완료: ${filename}`);
+    } catch (err) {
+      cb.setErrorBanner(err instanceof Error ? err.message : '공고표 생성 오류');
+    } finally {
+      setExportingHwpx(false);
+    }
+  };
+
+  const handleQuickTransferIn = () => {
+    const name = window.prompt('신규 전입생 이름을 입력하세요 (로컬 전용 저장):', '신규전입생');
+    if (name === null) return;
+    const isFemale = window.confirm('여학생인가요? (확인=여 / 취소=남)');
+    cb.addTransferInStudent({
+      name: name.trim() || '전입생',
+      gender: isFemale ? 'F' : 'M',
+      academicScore: 75,
+      behaviorWeight: 0,
+      supportTier: 0,
+      leadFlag: false,
+    });
   };
 
   const handleRunFromPolicy = async () => {
@@ -208,6 +272,28 @@ export function App() {
                     <span className="hidden sm:inline">익명 S001</span>
                   </>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLotteryModalOpen(true)}
+                disabled={!cb.activePlan}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                title="담임교사 블라인드 공정 추첨"
+              >
+                <Dices className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">담임추첨</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleQuickTransferIn}
+                disabled={!cb.activePlan}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                title="신규 전입생 최소 영향 자동 배정"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">전입</span>
               </button>
 
               <button
@@ -325,6 +411,19 @@ export function App() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => void handleExportExcelWorkbook()}
+                          className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                        >
+                          <FileSpreadsheet className="h-4 w-4 text-teal-600" />
+                          <div>
+                            <div>통합 엑셀 워크북 (.xlsx)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              요약·통계·교차표·반별시트·조정로그
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handleExportHwpx()}
                           className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
                         >
@@ -346,6 +445,19 @@ export function App() {
                             <div>담임용 개별 배정 통보표 (.hwpx)</div>
                             <div className="text-[10px] font-normal text-slate-400">
                               이전 반별 1페이지씩 인쇄·전달용
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportPublicNotice()}
+                          className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                        >
+                          <FileText className="h-4 w-4 text-sky-600" />
+                          <div>
+                            <div>신학기 발표 공고표 (.hwpx)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              가운데 마스킹(김*준) · 민감정보 제외
                             </div>
                           </div>
                         </button>
@@ -506,6 +618,7 @@ export function App() {
               <>
                 <BalanceMetricsDashboard
                   plan={cb.activePlan}
+                  students={cb.students}
                   policy={cb.policy}
                   auditLogs={cb.auditLogs}
                   hasMultiplePlans={cb.plans.length >= 2}
@@ -516,6 +629,8 @@ export function App() {
 
                 <ClassKanbanBoard
                   plan={cb.activePlan}
+                  allStudents={cb.students}
+                  policy={cb.policy}
                   studentMap={cb.studentMap}
                   roster={cb.roster}
                   showRealNames={cb.showRealNames}
@@ -527,6 +642,7 @@ export function App() {
                   onSwapStudents={cb.swapStudents}
                   onMoveStudent={cb.moveStudentToClass}
                   onUndo={cb.undoLastSwap}
+                  onToggleLockClass={cb.toggleLockClass}
                   onEditStudentConstraints={(id) => setEditingStudentId(id)}
                 />
               </>
@@ -581,6 +697,7 @@ export function App() {
             zeroPiiConfirmed={cb.zeroPiiConfirmed}
             onConfirmZeroPii={cb.setZeroPiiConfirmed}
             onUploadFile={cb.importSpreadsheetFile}
+            onOpenMultiMerge={() => setMultiMergeOpen(true)}
             onResetSample={cb.resetToSampleData}
             onSetTwinGroupMode={cb.setTwinGroupMode}
             showRealNames={cb.showRealNames}
@@ -655,6 +772,22 @@ export function App() {
         roster={cb.roster}
         showRealNames={cb.showRealNames}
         onClose={() => setDiffModalOpen(false)}
+      />
+
+      <TeacherLotteryModal
+        open={lotteryModalOpen}
+        plan={cb.activePlan}
+        policy={cb.policy}
+        onClose={() => setLotteryModalOpen(false)}
+      />
+
+      <MultiFileMergeModal
+        open={multiMergeOpen}
+        onClose={() => setMultiMergeOpen(false)}
+        onMerged={(merged) => {
+          cb.applyMergedSpreadsheet(merged);
+          setActiveTab('IMPORT');
+        }}
       />
     </div>
   );

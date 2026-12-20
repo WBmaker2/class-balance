@@ -6,13 +6,16 @@ import {
   History,
   Info,
   Scale,
+  ShieldCheck,
   Wrench,
 } from 'lucide-react';
-import type { AuditLogEntry, GradeAssignmentPlan, GradePolicy } from '../types/classBalance';
+import { analyzeCrossDimensionalBias } from '../services/solver/crossBiasAnalyzer';
+import type { AnonymizedStudent, AuditLogEntry, GradeAssignmentPlan, GradePolicy } from '../types/classBalance';
 import { PrevClassHeatmap } from './PrevClassHeatmap';
 
 interface BalanceMetricsDashboardProps {
   plan: GradeAssignmentPlan;
+  students: AnonymizedStudent[];
   policy: GradePolicy;
   auditLogs: AuditLogEntry[];
   hasMultiplePlans: boolean;
@@ -21,17 +24,18 @@ interface BalanceMetricsDashboardProps {
   onOpenPlanDiff?: () => void;
 }
 
-type ViewKey = 'academic' | 'tiers' | 'gender' | 'behavior' | 'leader' | 'capacity' | 'table' | 'heatmap' | 'audit';
+type ViewKey = 'academic' | 'tiers' | 'gender' | 'behavior' | 'leader' | 'capacity' | 'table' | 'heatmap' | 'bias' | 'audit';
 
 const VIEW_TABS: Array<{ key: ViewKey; label: string }> = [
   { key: 'academic', label: '학력 평균' },
-  { key: 'tiers', label: '학력 5등급 분포' },
-  { key: 'gender', label: '남학생 비율(%)' },
-  { key: 'behavior', label: '생활지도 합' },
-  { key: 'leader', label: '리더 수' },
-  { key: 'capacity', label: '인원/유효정원' },
-  { key: 'heatmap', label: '이전반 교차 히트맵' },
-  { key: 'table', label: '전체 비교표' },
+  { key: 'tiers', label: '학력 5등급' },
+  { key: 'gender', label: '성비(%)' },
+  { key: 'behavior', label: '생활지도' },
+  { key: 'leader', label: '리더' },
+  { key: 'capacity', label: '정원' },
+  { key: 'heatmap', label: '교차 히트맵' },
+  { key: 'bias', label: '2D 교차 진단' },
+  { key: 'table', label: '비교표' },
 ];
 
 const TIER_COLORS: Record<1 | 2 | 3 | 4 | 5, string> = {
@@ -44,6 +48,7 @@ const TIER_COLORS: Record<1 | 2 | 3 | 4 | 5, string> = {
 
 export function BalanceMetricsDashboard({
   plan,
+  students,
   policy,
   auditLogs,
   hasMultiplePlans,
@@ -52,6 +57,7 @@ export function BalanceMetricsDashboard({
   onOpenPlanDiff,
 }: BalanceMetricsDashboardProps) {
   const [activeView, setActiveView] = useState<ViewKey>('academic');
+  const crossAlerts = analyzeCrossDimensionalBias(plan, students);
 
   const isClean = plan.hardViolations.length === 0;
   const stats = plan.classStats;
@@ -377,6 +383,51 @@ export function BalanceMetricsDashboard({
 
         {/* 이전반 → 신설반 교차 히트맵 */}
         {activeView === 'heatmap' && <PrevClassHeatmap plan={plan} policy={policy} />}
+
+        {/* 2차원 교차 편중 진단 */}
+        {activeView === 'bias' && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="font-semibold text-slate-700">
+                2차원 교차 편중 자동 진단 (성별×생활지도 · 성별×상위권 · 리더×집중지도)
+              </span>
+              <span className="tabular-nums">경보 {crossAlerts.length}건</span>
+            </div>
+            {crossAlerts.length === 0 ? (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 py-6 text-center text-xs text-emerald-800 flex items-center justify-center gap-2 font-medium">
+                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                검출된 2차원 교차 편중 리스크가 없습니다. 균형 상태가 매우 우수합니다.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {crossAlerts.map((alert) => (
+                  <div
+                    key={alert.id}
+                    className={`rounded-xl border p-3 text-xs ${
+                      alert.severity === 'WARN'
+                        ? 'border-amber-300 bg-amber-50/70 text-amber-950'
+                        : 'border-slate-200 bg-slate-50 text-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold">{alert.message}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          alert.severity === 'WARN'
+                            ? 'bg-amber-200 text-amber-900'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {alert.severity === 'WARN' ? '주의' : '참고'}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] opacity-80">{alert.detail}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 수동 조정 이력 */}
         {activeView === 'audit' && (

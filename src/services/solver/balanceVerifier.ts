@@ -374,6 +374,7 @@ export function verifyClassAssignment(
   const classStats: ClassBalanceStats[] = [];
   let totalIsolatedStudents = 0;
   let totalKeptPairs = 0;
+  let prevPrevOverlapCount = 0;
   const prevClasses = Array.from(new Set(students.map((s) => s.prevClass))).sort((a, b) => a - b);
 
   for (let c = 1; c <= k; c++) {
@@ -551,6 +552,17 @@ export function verifyClassAssignment(
     }
     totalKeptPairs += keptSet.size;
 
+    // 전전반(2년 연속) 동일 반 중복 쌍 수 집계
+    const ppCounts = new Map<number, number>();
+    for (const m of members) {
+      if (m.prevPrevClass !== undefined && m.prevPrevClass >= 1) {
+        ppCounts.set(m.prevPrevClass, (ppCounts.get(m.prevPrevClass) ?? 0) + 1);
+      }
+    }
+    for (const cnt of ppCounts.values()) {
+      if (cnt >= 2) prevPrevOverlapCount += (cnt * (cnt - 1)) / 2;
+    }
+
     classStats.push({
       classNo: c,
       totalCount: members.length,
@@ -660,6 +672,7 @@ export function verifyClassAssignment(
       totalIsolatedStudents,
       keptPairSuccessCount: totalKeptPairs,
       keptPairTotalCount: keptTotal,
+      prevPrevOverlapCount,
       globalBalanceScore,
     },
   };
