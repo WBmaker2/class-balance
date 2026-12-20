@@ -1,37 +1,62 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { loadSampleGradeDataset } from '../data/sampleGradeData';
 import {
   optimizeClassBalanceWithGemini,
   parseGradePolicyWithGemini,
 } from '../services/gemini/classBalancePipeline';
-import { parseGradeCsvFile } from '../services/privacy/gradeAnonymizer';
+import { readSpreadsheetFile } from '../services/privacy/excelImporter';
+import {
+  autoDetectColumnMapping,
+  buildImportResultFromMappedRows,
+} from '../services/privacy/gradeAnonymizer';
 import { buildVerifiedPlan, verifyClassAssignment } from '../services/solver/balanceVerifier';
-import { solveClassBalanceLocally } from '../services/solver/localBalanceSolver';
+import {
+  repairAssignmentLocally,
+  solveClassBalanceLocally,
+  type SolverProgressEvent,
+} from '../services/solver/localBalanceSolver';
+import type {
+  SolverWorkerRequest,
+  SolverWorkerResponse,
+} from '../services/solver/solverWorker';
 import {
   deleteSnapshot,
   listSnapshots,
+  loadColumnMappingPreset,
   loadSavedApiKey,
+  loadSavedApiKeyScope,
   loadSavedDeepOpt,
   loadSavedSolverMode,
   saveApiKey,
+  saveColumnMappingPreset,
   saveDeepOpt,
   saveSnapshot,
   saveSolverMode,
 } from '../services/storage/balanceDb';
+import {
+  decryptSnapshotBackup,
+  encryptSnapshotBackup,
+} from '../services/storage/cryptoBackup';
 import type {
   AnonymizedStudent,
+  ApiKeyStorageScope,
+  AuditLogEntry,
+  ColumnMapping,
+  ExportOptions,
   GradeAssignmentPlan,
   GradeBalanceSnapshot,
   GradePolicy,
   HardConstraints,
   HomonymGroupSummary,
   LocalGradeRoster,
+  RawSpreadsheetData,
   SoftWeights,
   SolverMode,
+  TwinGroupMode,
 } from '../types/classBalance';
 
 const DEFAULT_POLICY_TEXT =
-  '동명이인과 쌍둥이, 지정 갈등 쌍은 반드시 다른 반으로 분리해 주세요. 특수교육대상자 배치 반은 정원을 2명 감축하고, 성비·학력 평균·생활지도 합계·리더 수가 반별로 고르게 분산되도록 편성해 주세요. 가능하면 이전 반 친구 최소 2명 이상 같은 반을 유지해 주세요.';
+  '동명이인과 쌍둥이, 지정 갈등 쌍은 반드시 다른 반으로 분리해 주세요. 특수교육대상자 배치 반은 정원을 2명 감축하고, 성비·학력 평균 및 상/중/하 등급 분포·생활지도 합계·리더 수가 반별로 고르게 분산되도록 편성해 주세요. 가능하면 이전 반 친구 최소 2명 이상 같은 반을 유지해 주세요.';
 
 function createDefaultPolicy(): GradePolicy {
   return {
@@ -48,6 +73,8 @@ function createDefaultPolicy(): GradePolicy {
       maxSupportTier2PerClass: 1,
       maxHighBehaviorPerClass: null,
       minPrevClassmates: 2,
+      twinGroupOverrides: {},
+      balanceAcademicTiers: true,
     },
     softWeights: {
       gender: 85,
@@ -59,9 +86,9 @@ function createDefaultPolicy(): GradePolicy {
     },
     parsedSummaryLines: [
       '동명이인 전원 다른 반 분리 (Hard)',
-      '쌍둥이·갈등 지정 쌍 전원 분리 (Hard)',
+      '쌍둥이·갈등 지정 쌍 분리 / 그룹별 합반 오버라이드 지원 (Hard)',
       '특수교육대상자(지원 2단계) 배치 반 정원 2명 감축 (Hard)',
-      '성비·학력·생활지도·리더 균등 분산 (Soft)',
+      '성비·학력 평균 및 5단계 등급·생활지도·리더 균등 분산 (Soft)',
       '이전 반 친구 최소 2명 이상 동반 유지 목표 (Soft)',
     ],
   };
@@ -77,22 +104,37 @@ export function useClassBalance() {
   const [students, setStudents] = useState<AnonymizedStudent[]>([]);
   const [roster, setRoster] = useState<LocalGradeRoster>({});
   const [homonymGroups, setHomonymGroups] = useState<HomonymGroupSummary[]>([]);
-  const [datasetSource, setDatasetSource] = useState<'SAMPLE' | 'CSV'>('SAMPLE');
+  const [datasetSource, setDatasetSource] = useState<'SAMPLE' | 'CSV' | 'XLSX'>('SAMPLE');
   const [datasetEncoding, setDatasetEncoding] = useState<'UTF-8' | 'EUC-KR'>('UTF-8');
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
   const [zeroPiiConfirmed, setZeroPiiConfirmed] = useState<boolean>(true);
 
+  // 컬럼 매핑 모달 상태
+  const [pendingSpreadsheet, setPendingSpreadsheet] = useState<RawSpreadsheetData | null>(null);
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [pendingMapping, setPendingMapping] = useState<ColumnMapping>({});
+  const [mappingModalOpen, setMappingModalOpen] = useState<boolean>(false);
+
   const [policy, setPolicy] = useState<GradePolicy>(createDefaultPolicy);
   const [solverMode, setSolverModeState] = useState<SolverMode>(loadSavedSolverMode);
   const [apiKey, setApiKeyState] = useState<string>(loadSavedApiKey);
+  const [apiKeyScope, setApiKeyScopeState] = useState<ApiKeyStorageScope>(loadSavedApiKeyScope);
   const [deepOptimization, setDeepOptimizationState] = useState<boolean>(loadSavedDeepOpt);
+
+  const [exportOptions, setExportOptions] = useState<ExportOptions>({
+    numberingMode: 'INTEGRATED',
+    transferOutLast: true,
+    includeRealNames: true,
+  });
 
   const [plans, setPlans] = useState<GradeAssignmentPlan[]>([]);
   const [activePlanId, setActivePlanId] = useState<string>('');
-  const [showRealNames, setShowRealNames] = useState<boolean>(true);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [swapReasonDraft, setSwapReasonDraft] = useState<string>('');
 
   const [isParsingPolicy, setIsParsingPolicy] = useState<boolean>(false);
   const [isSolving, setIsSolving] = useState<boolean>(false);
+  const [solverProgress, setSolverProgress] = useState<SolverProgressEvent | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [conflictReasons, setConflictReasons] = useState<string[]>([]);
@@ -102,18 +144,56 @@ export function useClassBalance() {
   const [undoStack, setUndoStack] = useState<SwapHistoryEntry[]>([]);
   const [snapshots, setSnapshots] = useState<GradeBalanceSnapshot[]>([]);
 
+  const workerRef = useRef<Worker | null>(null);
+
   const studentMap = useMemo(() => {
     const map = new Map<string, AnonymizedStudent>();
     for (const s of students) map.set(s.anonId, s);
     return map;
   }, [students]);
 
+  const twinGroups = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const s of students) {
+      if (s.twinGroupId) {
+        const list = map.get(s.twinGroupId) ?? [];
+        list.push(s.anonId);
+        map.set(s.twinGroupId, list);
+      }
+    }
+    return Array.from(map.entries()).map(([groupId, memberAnonIds]) => ({
+      groupId,
+      memberAnonIds,
+      mode: (policy.hardConstraints.twinGroupOverrides?.[groupId] ?? 'SEPARATE') as TwinGroupMode,
+    }));
+  }, [students, policy.hardConstraints.twinGroupOverrides]);
+
   const activePlan = useMemo(
     () => plans.find((p) => p.planId === activePlanId) ?? plans[0] ?? null,
     [plans, activePlanId]
   );
 
-  // 초기 모의 데이터 로드 & IndexedDB 스냅샷 목록 불러오기
+  const showRealNames = exportOptions.includeRealNames;
+  const setShowRealNames = useCallback((updater: boolean | ((prev: boolean) => boolean)) => {
+    setExportOptions((prev) => ({
+      ...prev,
+      includeRealNames: typeof updater === 'function' ? updater(prev.includeRealNames) : updater,
+    }));
+  }, []);
+
+  const appendAudit = useCallback(
+    (entry: Omit<AuditLogEntry, 'id' | 'timestamp'>) => {
+      const full: AuditLogEntry = {
+        ...entry,
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+      };
+      setAuditLogs((prev) => [full, ...prev.slice(0, 199)]);
+    },
+    []
+  );
+
+  // 초기 모의 데이터 로드
   useEffect(() => {
     const sample = loadSampleGradeDataset();
     const initialPolicy = createDefaultPolicy();
@@ -134,6 +214,10 @@ export function useClassBalance() {
     }
 
     void listSnapshots().then(setSnapshots);
+
+    return () => {
+      workerRef.current?.terminate();
+    };
   }, []);
 
   const setSolverMode = useCallback((mode: SolverMode) => {
@@ -141,74 +225,136 @@ export function useClassBalance() {
     saveSolverMode(mode);
   }, []);
 
-  const updateApiKey = useCallback((key: string) => {
+  const updateApiKey = useCallback((key: string, scope: ApiKeyStorageScope = apiKeyScope) => {
     const trimmed = key.trim();
     setApiKeyState(trimmed);
-    saveApiKey(trimmed);
-  }, []);
+    setApiKeyScopeState(scope);
+    saveApiKey(trimmed, scope);
+  }, [apiKeyScope]);
 
   const setDeepOptimization = useCallback((enabled: boolean) => {
     setDeepOptimizationState(enabled);
     saveDeepOpt(enabled);
   }, []);
 
-  // CSV 업로드 처리
-  const importCsvFile = useCallback(
-    async (file: File) => {
-      setErrorBanner(null);
-      try {
-        const result = await parseGradeCsvFile(file);
-        setStudents(result.students);
-        setRoster(result.roster);
-        setHomonymGroups(result.homonymGroups);
-        setDatasetSource('CSV');
-        setDatasetEncoding(result.detectedEncoding);
-        setImportWarnings(result.warnings);
-        setZeroPiiConfirmed(false); // 실제 CSV 업로드 시 Zero-PII 확인 게이트 활성화
-        setUndoStack([]);
+  const applyImportedResult = useCallback(
+    (
+      result: ReturnType<typeof buildImportResultFromMappedRows>,
+      fileName: string,
+      fileType: 'CSV' | 'XLSX'
+    ) => {
+      setStudents(result.students);
+      setRoster(result.roster);
+      setHomonymGroups(result.homonymGroups);
+      setDatasetSource(fileType);
+      setDatasetEncoding(result.detectedEncoding);
+      setImportWarnings(result.warnings);
+      setZeroPiiConfirmed(false);
+      setUndoStack([]);
+      setAuditLogs([]);
 
-        // 이전 반 개수를 기본 목표 학급 수로 추정
-        const prevClassCount = new Set(result.students.map((s) => s.prevClass)).size;
-        const suggestedClasses = Math.max(2, Math.min(20, prevClassCount));
-        const nextPolicy: GradePolicy = {
-          ...policy,
-          targetClassCount: suggestedClasses,
-          hardConstraints: {
-            ...policy.hardConstraints,
-            maxSupportTier2PerClass:
-              result.supportTier2Count > 0
-                ? Math.ceil(result.supportTier2Count / suggestedClasses)
-                : null,
-          },
-        };
-        setPolicy(nextPolicy);
+      const prevClassCount = new Set(result.students.map((s) => s.prevClass)).size;
+      const suggestedClasses = Math.max(2, Math.min(20, prevClassCount));
+      const nextPolicy: GradePolicy = {
+        ...policy,
+        targetClassCount: suggestedClasses,
+        hardConstraints: {
+          ...policy.hardConstraints,
+          maxSupportTier2PerClass:
+            result.supportTier2Count > 0
+              ? Math.ceil(result.supportTier2Count / suggestedClasses)
+              : null,
+          twinGroupOverrides: {},
+        },
+      };
+      setPolicy(nextPolicy);
 
-        // 즉시 로컬 솔버 실행해 보드 갱신
-        const solved = solveClassBalanceLocally(result.students, nextPolicy);
-        if (solved.feasible && solved.plans.length > 0) {
-          setPlans(solved.plans);
-          setActivePlanId(solved.plans[0].planId);
-          setConflictReasons([]);
-          setConflictSuggestions([]);
-          setLastSwapToast(
-            `${file.name} (${result.rawCount}명 · ${result.detectedEncoding}) 익명화 완료 · 동명이인 ${result.homonymGroups.length}그룹 자동 검출`
-          );
-        } else {
-          setPlans([]);
-          setActivePlanId('');
-          setConflictReasons(solved.conflictReasons);
-          setConflictSuggestions(solved.suggestions);
-        }
-        return true;
-      } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : 'CSV 파일을 불러오지 못했습니다.');
-        return false;
+      const solved = solveClassBalanceLocally(result.students, nextPolicy, {
+        iterations: 9000,
+        restarts: 2,
+      });
+      if (solved.feasible && solved.plans.length > 0) {
+        setPlans(solved.plans);
+        setActivePlanId(solved.plans[0].planId);
+        setConflictReasons([]);
+        setConflictSuggestions([]);
+        setLastSwapToast(
+          `${fileName} (${result.rawCount}명 · ${result.detectedEncoding}) 익명화 완료 · 동명이인 ${result.homonymGroups.length}그룹 검출`
+        );
+      } else {
+        setPlans([]);
+        setActivePlanId('');
+        setConflictReasons(solved.conflictReasons);
+        setConflictSuggestions(solved.suggestions);
       }
     },
     [policy]
   );
 
-  // 모의 데이터 재로드
+  // CSV / XLSX 파일 업로드 (비표준 헤더·XLSX 시트는 컬럼 매핑 모달 오픈)
+  const importSpreadsheetFile = useCallback(
+    async (file: File, forceOpenMapping = false) => {
+      setErrorBanner(null);
+      try {
+        const raw = await readSpreadsheetFile(file);
+        const preset = loadColumnMappingPreset();
+        const detected = autoDetectColumnMapping(raw.headers, preset);
+
+        if (
+          forceOpenMapping ||
+          raw.fileType === 'XLSX' ||
+          (!detected.name && !detected.prevNo)
+        ) {
+          setPendingFile(file);
+          setPendingSpreadsheet(raw);
+          setPendingMapping(detected);
+          setMappingModalOpen(true);
+          return true;
+        }
+
+        const result = buildImportResultFromMappedRows(raw.rows, detected, raw.detectedEncoding);
+        applyImportedResult(result, file.name, raw.fileType);
+        return true;
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '파일을 불러오지 못했습니다.');
+        return false;
+      }
+    },
+    [applyImportedResult]
+  );
+
+  const changePendingSheet = useCallback(
+    async (sheetName: string) => {
+      if (!pendingFile) return;
+      const raw = await readSpreadsheetFile(pendingFile, sheetName);
+      const preset = loadColumnMappingPreset();
+      setPendingSpreadsheet(raw);
+      setPendingMapping(autoDetectColumnMapping(raw.headers, preset));
+    },
+    [pendingFile]
+  );
+
+  const confirmColumnMapping = useCallback(
+    (mapping: ColumnMapping) => {
+      if (!pendingSpreadsheet) return;
+      try {
+        saveColumnMappingPreset(mapping);
+        const result = buildImportResultFromMappedRows(
+          pendingSpreadsheet.rows,
+          mapping,
+          pendingSpreadsheet.detectedEncoding
+        );
+        applyImportedResult(result, pendingSpreadsheet.fileName, pendingSpreadsheet.fileType);
+        setMappingModalOpen(false);
+        setPendingSpreadsheet(null);
+        setPendingFile(null);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '매핑 적용 중 오류가 발생했습니다.');
+      }
+    },
+    [applyImportedResult, pendingSpreadsheet]
+  );
+
   const resetToSampleData = useCallback(() => {
     const sample = loadSampleGradeDataset();
     const freshPolicy = createDefaultPolicy();
@@ -221,6 +367,7 @@ export function useClassBalance() {
     setZeroPiiConfirmed(true);
     setPolicy(freshPolicy);
     setUndoStack([]);
+    setAuditLogs([]);
     setErrorBanner(null);
     setConflictReasons([]);
     setConflictSuggestions([]);
@@ -236,30 +383,25 @@ export function useClassBalance() {
     setLastSwapToast('210명 · 7개 반 모의 데이터셋으로 초기화했습니다.');
   }, []);
 
-  // 정책 업데이트 (변경 시 현재 활성 후보안들도 즉시 재검산)
-  const reverifyPlansWithPolicy = useCallback(
-    (nextPolicy: GradePolicy) => {
-      setPlans((prev) =>
-        prev.map((plan) => {
-          const verified = verifyClassAssignment(plan.classAssignments, students, nextPolicy);
-          return {
-            ...plan,
-            hardViolations: verified.hardViolations,
-            classStats: verified.classStats,
-            metrics: verified.metrics,
-          };
-        })
-      );
-    },
-    [students]
-  );
+  const reverifyAll = useCallback((nextStudents: AnonymizedStudent[], nextPolicy: GradePolicy) => {
+    setPlans((prev) =>
+      prev.map((plan) => {
+        const verified = verifyClassAssignment(plan.classAssignments, nextStudents, nextPolicy);
+        return {
+          ...plan,
+          hardViolations: verified.hardViolations,
+          classStats: verified.classStats,
+          metrics: verified.metrics,
+        };
+      })
+    );
+  }, []);
 
   const updatePolicyMeta = useCallback(
     (patch: Partial<Pick<GradePolicy, 'schoolName' | 'gradeLabel' | 'academicYear' | 'naturalPolicyText' | 'targetClassCount'>>) => {
       setPolicy((prev) => {
         const next = { ...prev, ...patch };
         if (patch.targetClassCount !== undefined && patch.targetClassCount !== prev.targetClassCount) {
-          // 학급 수 변경 시 기존 배정 유효성은 달라지므로 솔버 재실행 안내
           setLastSwapToast(`목표 학급 수가 ${patch.targetClassCount}개 반으로 변경되었습니다. [균형 반 편성 실행]을 눌러 재계산하세요.`);
         }
         return next;
@@ -275,11 +417,32 @@ export function useClassBalance() {
           ...prev,
           hardConstraints: { ...prev.hardConstraints, ...patch },
         };
-        reverifyPlansWithPolicy(next);
+        reverifyAll(students, next);
         return next;
       });
     },
-    [reverifyPlansWithPolicy]
+    [reverifyAll, students]
+  );
+
+  const setTwinGroupMode = useCallback(
+    (groupId: string, mode: TwinGroupMode) => {
+      setPolicy((prev) => {
+        const next: GradePolicy = {
+          ...prev,
+          hardConstraints: {
+            ...prev.hardConstraints,
+            twinGroupOverrides: {
+              ...(prev.hardConstraints.twinGroupOverrides ?? {}),
+              [groupId]: mode,
+            },
+          },
+        };
+        reverifyAll(students, next);
+        return next;
+      });
+      setLastSwapToast(`쌍둥이 ${groupId}: ${mode === 'KEEP' ? '합반 희망' : '분리'} 정책으로 변경되었습니다.`);
+    },
+    [reverifyAll, students]
   );
 
   const updateSoftWeights = useCallback(
@@ -289,14 +452,135 @@ export function useClassBalance() {
           ...prev,
           softWeights: { ...prev.softWeights, ...patch },
         };
-        reverifyPlansWithPolicy(next);
+        reverifyAll(students, next);
         return next;
       });
     },
-    [reverifyPlansWithPolicy]
+    [reverifyAll, students]
   );
 
-  // Stage 1: 자연어 편성 원칙 파싱 (Gemini API 또는 오프라인 휴리스틱 파서)
+  // 개별 학생 제약 편집 (Pin / Exclude / 전출 / 로컬 메모)
+  const updateStudentConstraint = useCallback(
+    (
+      anonId: string,
+      patch: {
+        pinnedClass?: number | null;
+        excludedClasses?: number[];
+        transferOut?: boolean;
+        localNote?: string;
+        constraintReason?: string;
+      }
+    ) => {
+      if (patch.localNote !== undefined || patch.constraintReason !== undefined) {
+        setRoster((prev) => ({
+          ...prev,
+          [anonId]: {
+            ...prev[anonId],
+            ...(patch.localNote !== undefined ? { localNote: patch.localNote || undefined } : {}),
+            ...(patch.constraintReason !== undefined
+              ? { constraintReason: patch.constraintReason || undefined }
+              : {}),
+          },
+        }));
+      }
+
+      if (
+        patch.pinnedClass !== undefined ||
+        patch.excludedClasses !== undefined ||
+        patch.transferOut !== undefined
+      ) {
+        setStudents((prev) => {
+          const next = prev.map((s) => {
+            if (s.anonId !== anonId) return s;
+            return {
+              ...s,
+              ...(patch.pinnedClass !== undefined
+                ? { pinnedClass: patch.pinnedClass ?? undefined }
+                : {}),
+              ...(patch.excludedClasses !== undefined
+                ? {
+                    excludedClasses:
+                      patch.excludedClasses.length > 0 ? patch.excludedClasses : undefined,
+                  }
+                : {}),
+              ...(patch.transferOut !== undefined
+                ? { transferOut: patch.transferOut || undefined }
+                : {}),
+            };
+          });
+          reverifyAll(next, policy);
+          return next;
+        });
+      }
+    },
+    [policy, reverifyAll]
+  );
+
+  const toggleSeparatePair = useCallback(
+    (idA: string, idB: string) => {
+      if (idA === idB) return;
+      setStudents((prev) => {
+        const a = prev.find((s) => s.anonId === idA);
+        const already = a?.separateWith.includes(idB) ?? false;
+        const next = prev.map((s) => {
+          if (s.anonId === idA) {
+            return {
+              ...s,
+              separateWith: already
+                ? s.separateWith.filter((x) => x !== idB)
+                : [...s.separateWith, idB],
+              keepWith: s.keepWith.filter((x) => x !== idB),
+            };
+          }
+          if (s.anonId === idB) {
+            return {
+              ...s,
+              separateWith: already
+                ? s.separateWith.filter((x) => x !== idA)
+                : [...s.separateWith, idA],
+              keepWith: s.keepWith.filter((x) => x !== idA),
+            };
+          }
+          return s;
+        });
+        reverifyAll(next, policy);
+        return next;
+      });
+    },
+    [policy, reverifyAll]
+  );
+
+  const toggleKeepPair = useCallback(
+    (idA: string, idB: string) => {
+      if (idA === idB) return;
+      setStudents((prev) => {
+        const a = prev.find((s) => s.anonId === idA);
+        const already = a?.keepWith.includes(idB) ?? false;
+        const next = prev.map((s) => {
+          if (s.anonId === idA) {
+            return {
+              ...s,
+              keepWith: already ? s.keepWith.filter((x) => x !== idB) : [...s.keepWith, idB],
+              separateWith: s.separateWith.filter((x) => x !== idB),
+            };
+          }
+          if (s.anonId === idB) {
+            return {
+              ...s,
+              keepWith: already ? s.keepWith.filter((x) => x !== idA) : [...s.keepWith, idA],
+              separateWith: s.separateWith.filter((x) => x !== idA),
+            };
+          }
+          return s;
+        });
+        reverifyAll(next, policy);
+        return next;
+      });
+    },
+    [policy, reverifyAll]
+  );
+
+  // Stage 1: 자연어 원칙 파싱
   const parsePolicyText = useCallback(async () => {
     setErrorBanner(null);
     setIsParsingPolicy(true);
@@ -314,6 +598,7 @@ export function useClassBalance() {
         const nextPolicy: GradePolicy = {
           ...policy,
           hardConstraints: {
+            ...policy.hardConstraints,
             separateHomonyms: parsed.separateHomonyms,
             separatePairs: parsed.separatePairs,
             reduceCapForSupport: parsed.reduceCapForSupport,
@@ -321,23 +606,33 @@ export function useClassBalance() {
             maxSupportTier2PerClass: parsed.maxSupportTier2PerClass,
             maxHighBehaviorPerClass: parsed.maxHighBehaviorPerClass,
             minPrevClassmates: parsed.minPrevClassmates,
+            balanceAcademicTiers: parsed.balanceAcademicTiers,
           },
           softWeights: parsed.softWeights,
           parsedSummaryLines: parsed.parsedSummaryLines,
         };
         setPolicy(nextPolicy);
-        reverifyPlansWithPolicy(nextPolicy);
+        reverifyAll(students, nextPolicy);
         setLastSwapToast('Gemini Stage 1 원칙 파싱 완료 — 추출된 제약 조건을 확인해 주세요.');
       } else {
-        // 오프라인 규칙 기반 간이 파서
         const txt = policy.naturalPolicyText;
-        const separateHomonyms = !txt.includes('동명이인 허용') && (txt.includes('동명이인') || policy.hardConstraints.separateHomonyms);
-        const separatePairs = !txt.includes('갈등 허용') && (txt.includes('분리') || txt.includes('쌍둥이') || txt.includes('갈등') || policy.hardConstraints.separatePairs);
+        const separateHomonyms =
+          !txt.includes('동명이인 허용') && (txt.includes('동명이인') || policy.hardConstraints.separateHomonyms);
+        const separatePairs =
+          !txt.includes('갈등 허용') &&
+          (txt.includes('분리') || txt.includes('쌍둥이') || txt.includes('갈등') || policy.hardConstraints.separatePairs);
         const capMatch = txt.match(/(\d+)\s*명\s*감축/);
-        const reduceCapForSupport = capMatch ? Number(capMatch[1]) > 0 : txt.includes('감축') || policy.hardConstraints.reduceCapForSupport;
-        const supportReductionPerStudent = capMatch ? Math.min(4, Math.max(0, Number(capMatch[1]))) : policy.hardConstraints.supportReductionPerStudent;
+        const reduceCapForSupport = capMatch
+          ? Number(capMatch[1]) > 0
+          : txt.includes('감축') || policy.hardConstraints.reduceCapForSupport;
+        const supportReductionPerStudent = capMatch
+          ? Math.min(4, Math.max(0, Number(capMatch[1])))
+          : policy.hardConstraints.supportReductionPerStudent;
         const friendMatch = txt.match(/친구\s*(?:최소\s*)?(\d+)\s*명/);
-        const minPrevClassmates = friendMatch ? Math.min(5, Math.max(0, Number(friendMatch[1]))) : policy.hardConstraints.minPrevClassmates;
+        const minPrevClassmates = friendMatch
+          ? Math.min(5, Math.max(0, Number(friendMatch[1])))
+          : policy.hardConstraints.minPrevClassmates;
+        const balanceAcademicTiers = txt.includes('등급') || txt.includes('구간') || policy.hardConstraints.balanceAcademicTiers !== false;
 
         const nextWeights: SoftWeights = { ...policy.softWeights };
         if (txt.includes('생활지도')) nextWeights.behavior = 95;
@@ -345,14 +640,6 @@ export function useClassBalance() {
         if (txt.includes('학력')) nextWeights.academic = 90;
         if (txt.includes('리더')) nextWeights.leader = 85;
         if (txt.includes('친구')) nextWeights.friendKeep = 85;
-
-        const summaryLines: string[] = [
-          `동명이인 분리: ${separateHomonyms ? '적용 (Hard)' : '미적용'}`,
-          `쌍둥이·갈등 지정 쌍 분리: ${separatePairs ? '적용 (Hard)' : '미적용'}`,
-          `특수교육 배치 반 정원 감축: ${reduceCapForSupport ? `반당 ${supportReductionPerStudent}명 감축 (Hard)` : '미적용'}`,
-          `이전 반 친구 최소 유지 목표: ${minPrevClassmates}명 (Soft)`,
-          `오프라인 키워드 분석 완료 (Gemini API 모드 전환 시 정밀 해석 가능)`,
-        ];
 
         const nextPolicy: GradePolicy = {
           ...policy,
@@ -363,12 +650,19 @@ export function useClassBalance() {
             reduceCapForSupport,
             supportReductionPerStudent,
             minPrevClassmates,
+            balanceAcademicTiers,
           },
           softWeights: nextWeights,
-          parsedSummaryLines: summaryLines,
+          parsedSummaryLines: [
+            `동명이인 분리: ${separateHomonyms ? '적용 (Hard)' : '미적용'}`,
+            `쌍둥이·갈등 지정 쌍 분리: ${separatePairs ? '적용 (Hard)' : '미적용'}`,
+            `특수교육 배치 반 정원 감축: ${reduceCapForSupport ? `반당 ${supportReductionPerStudent}명 감축 (Hard)` : '미적용'}`,
+            `학력 5단계 등급 분포 균등화: ${balanceAcademicTiers ? '적용' : '미적용'}`,
+            `이전 반 친구 최소 유지 목표: ${minPrevClassmates}명 (Soft)`,
+          ],
         };
         setPolicy(nextPolicy);
-        reverifyPlansWithPolicy(nextPolicy);
+        reverifyAll(students, nextPolicy);
         setLastSwapToast('오프라인 원칙 키워드 분석 완료.');
       }
     } catch (err) {
@@ -377,20 +671,33 @@ export function useClassBalance() {
       setIsParsingPolicy(false);
       setStatusMessage('');
     }
-  }, [apiKey, homonymGroups, policy, reverifyPlansWithPolicy, roster, solverMode, students]);
+  }, [apiKey, homonymGroups, policy, reverifyAll, roster, solverMode, students]);
 
-  // Stage 2: 3종 후보안 균형 최적화 실행
+  // Web Worker 취소
+  const cancelOptimization = useCallback(() => {
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    setIsSolving(false);
+    setSolverProgress(null);
+    setStatusMessage('');
+    setLastSwapToast('최적화 실행을 중단했습니다.');
+  }, []);
+
+  // Stage 2: 최적화 실행 (로컬은 Web Worker로 논블로킹 진행!)
   const runOptimization = useCallback(async () => {
     setErrorBanner(null);
     setConflictReasons([]);
     setConflictSuggestions([]);
     setIsSolving(true);
+    setSolverProgress(null);
 
     try {
       if (solverMode === 'GEMINI') {
         if (!apiKey.trim()) {
           throw new Error(
-            'Gemini AI 최적화 모드를 사용하려면 먼저 상단 [API 키]에서 Google AI Studio 키를 입력하거나, [오프라인 로컬 모드]로 전환해 주세요.'
+            'Gemini AI 최적화 모드를 사용하려면 상단 [API 키]에서 키를 입력하거나 [오프라인 로컬] 모드로 전환해 주세요.'
           );
         }
         const result = await optimizeClassBalanceWithGemini({
@@ -410,16 +717,58 @@ export function useClassBalance() {
         setActivePlanId(result.plans[0].planId);
         setUndoStack([]);
         setLastSwapToast(
-          `Gemini 최적화 완료: 후보안 ${result.plans.length}종 산출 (최고 균형 지수 ${Math.max(...result.plans.map((p) => p.metrics.globalBalanceScore))})`
+          `Gemini 최적화 완료: 후보안 ${result.plans.length}종 (최고 균형 지수 ${Math.max(...result.plans.map((p) => p.metrics.globalBalanceScore))})`
         );
       } else {
-        setStatusMessage('오프라인 시뮬레이티드 어닐링으로 후보안 A/B/C 탐색 중...');
-        // UI 페인트 여유 확보
-        await new Promise((r) => setTimeout(r, 30));
-        const result = solveClassBalanceLocally(students, policy, {
-          iterations: deepOptimization ? 20000 : 10000,
-          restarts: deepOptimization ? 4 : 2,
-        });
+        const iterations = deepOptimization ? 26000 : 11000;
+        const restarts = deepOptimization ? 4 : 2;
+        setStatusMessage('Web Worker에서 다목적 균형 최적화 실행 중...');
+
+        const result = await new Promise<ReturnType<typeof solveClassBalanceLocally>>(
+          (resolve, reject) => {
+            try {
+              const worker = new Worker(
+                new URL('../services/solver/solverWorker.ts', import.meta.url),
+                { type: 'module' }
+              );
+              workerRef.current = worker;
+              worker.onmessage = (e: MessageEvent<SolverWorkerResponse>) => {
+                const msg = e.data;
+                if (msg.type === 'PROGRESS') {
+                  setSolverProgress(msg.payload);
+                  setStatusMessage(
+                    `${msg.payload.stageLabel} · ${msg.payload.progressPct}%`
+                  );
+                } else if (msg.type === 'DONE') {
+                  worker.terminate();
+                  workerRef.current = null;
+                  resolve(msg.payload);
+                } else if (msg.type === 'ERROR') {
+                  worker.terminate();
+                  workerRef.current = null;
+                  reject(new Error(msg.message));
+                }
+              };
+              worker.onerror = (err) => {
+                worker.terminate();
+                workerRef.current = null;
+                reject(new Error(err.message || '워커 실행 오류'));
+              };
+              const req: SolverWorkerRequest = {
+                type: 'RUN',
+                students,
+                policy,
+                iterations,
+                restarts,
+              };
+              worker.postMessage(req);
+            } catch {
+              // 워커 미지원 환경 폴백
+              resolve(solveClassBalanceLocally(students, policy, { iterations, restarts }));
+            }
+          }
+        );
+
         if (!result.feasible) {
           setConflictReasons(result.conflictReasons);
           setConflictSuggestions(result.suggestions);
@@ -430,29 +779,63 @@ export function useClassBalance() {
         setUndoStack([]);
         const zeroCount = result.plans.filter((p) => p.hardViolations.length === 0).length;
         setLastSwapToast(
-          `로컬 최적화 완료: 후보안 3종 산출 (위반 0건: ${zeroCount}/3 · 최고 균형 지수 ${Math.max(...result.plans.map((p) => p.metrics.globalBalanceScore))})`
+          `로컬 최적화 완료: 후보안 3종 (위반 0건: ${zeroCount}/3 · 최고 균형 지수 ${Math.max(...result.plans.map((p) => p.metrics.globalBalanceScore))})`
         );
       }
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : '최적화 실행 중 오류가 발생했습니다. 오프라인 로컬 모드로 전환해 시도할 수 있습니다.'
-      );
+      setErrorBanner(err instanceof Error ? err.message : '최적화 실행 중 오류가 발생했습니다.');
     } finally {
       setIsSolving(false);
+      setSolverProgress(null);
       setStatusMessage('');
     }
   }, [apiKey, deepOptimization, policy, roster, solverMode, students]);
 
-  // 두 학생 맞교환 (실시간 결정론적 재검산)
+  // 현재 활성안 원클릭 자동 수선 (Auto-Repair)
+  const autoRepairActivePlan = useCallback(() => {
+    if (!activePlan) return;
+    const prevAssignments: Record<number, string[]> = {};
+    for (const [cStr, ids] of Object.entries(activePlan.classAssignments)) {
+      prevAssignments[Number(cStr)] = [...ids];
+    }
+
+    const repaired = repairAssignmentLocally(
+      activePlan.classAssignments,
+      students,
+      policy,
+      8000
+    );
+    const updated = buildVerifiedPlan({
+      ...activePlan,
+      classAssignments: repaired,
+      students,
+      policy,
+    });
+
+    setUndoStack((prev) => [
+      ...prev.slice(-39),
+      { planId: activePlan.planId, prevAssignments, label: '위반 자동 수선' },
+    ]);
+    setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
+    appendAudit({
+      planId: activePlan.planId,
+      source: 'AUTO_REPAIR',
+      anonIds: [],
+      summary: `자동 수선 실행: 위반 ${activePlan.hardViolations.length}건 → ${updated.hardViolations.length}건 (균형 지수 ${updated.metrics.globalBalanceScore})`,
+      reason: swapReasonDraft.trim() || '자동 제약 수선',
+    });
+    setLastSwapToast(
+      `자동 수선 완료: 위반 ${activePlan.hardViolations.length}건 → ${updated.hardViolations.length}건 · 균형 지수 ${updated.metrics.globalBalanceScore}`
+    );
+  }, [activePlan, appendAudit, policy, students, swapReasonDraft]);
+
+  // 두 학생 맞교환
   const swapStudents = useCallback(
-    (anonIdA: string, anonIdB: string) => {
+    (anonIdA: string, anonIdB: string, source: 'DRAG' | 'CLICK' = 'DRAG') => {
       if (!activePlan || anonIdA === anonIdB) return;
       const assignments = activePlan.classAssignments;
       let classA = -1;
       let classB = -1;
-
       for (const [cStr, ids] of Object.entries(assignments)) {
         const c = Number(cStr);
         if (ids.includes(anonIdA)) classA = c;
@@ -468,12 +851,8 @@ export function useClassBalance() {
         nextAssignments[c] = [...ids];
       }
 
-      nextAssignments[classA] = nextAssignments[classA].map((id) =>
-        id === anonIdA ? anonIdB : id
-      );
-      nextAssignments[classB] = nextAssignments[classB].map((id) =>
-        id === anonIdB ? anonIdA : id
-      );
+      nextAssignments[classA] = nextAssignments[classA].map((id) => (id === anonIdA ? anonIdB : id));
+      nextAssignments[classB] = nextAssignments[classB].map((id) => (id === anonIdB ? anonIdA : id));
 
       const updated = buildVerifiedPlan({
         ...activePlan,
@@ -482,29 +861,33 @@ export function useClassBalance() {
         policy,
       });
 
-      setUndoStack((prev) => [
-        ...prev.slice(-39),
-        {
-          planId: activePlan.planId,
-          prevAssignments,
-          label: `${anonIdA}(${classA}반) ↔ ${anonIdB}(${classB}반)`,
-        },
-      ]);
-      setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
-
       const aLabel = showRealNames ? roster[anonIdA]?.name ?? anonIdA : anonIdA;
       const bLabel = showRealNames ? roster[anonIdB]?.name ?? anonIdB : anonIdB;
+      const summary = `${aLabel}(${classA}반) ↔ ${bLabel}(${classB}반)`;
+
+      setUndoStack((prev) => [
+        ...prev.slice(-39),
+        { planId: activePlan.planId, prevAssignments, label: summary },
+      ]);
+      setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
+      appendAudit({
+        planId: activePlan.planId,
+        source,
+        anonIds: [anonIdA, anonIdB],
+        summary,
+        reason: swapReasonDraft.trim() || undefined,
+      });
+
       const deltaV = updated.hardViolations.length - activePlan.hardViolations.length;
       setLastSwapToast(
         deltaV > 0
-          ? `⚠️ ${aLabel}(${classA}반) ↔ ${bLabel}(${classB}반) 맞교환 · 새 Hard 위반 ${deltaV}건 발생`
-          : `✓ ${aLabel}(${classA}반) ↔ ${bLabel}(${classB}반) 맞교환 · 균형 지수 ${updated.metrics.globalBalanceScore}`
+          ? `⚠️ ${summary} 맞교환 · 새 Hard 위반 ${deltaV}건 발생`
+          : `✓ ${summary} 맞교환 · 균형 지수 ${updated.metrics.globalBalanceScore}`
       );
     },
-    [activePlan, policy, roster, showRealNames, students]
+    [activePlan, appendAudit, policy, roster, showRealNames, students, swapReasonDraft]
   );
 
-  // 학생을 다른 반으로 이동
   const moveStudentToClass = useCallback(
     (anonId: string, targetClassNo: number) => {
       if (!activePlan) return;
@@ -534,25 +917,26 @@ export function useClassBalance() {
         policy,
       });
 
+      const sLabel = showRealNames ? roster[anonId]?.name ?? anonId : anonId;
+      const summary = `${sLabel}: ${fromClass}반 → ${targetClassNo}반`;
+
       setUndoStack((prev) => [
         ...prev.slice(-39),
-        {
-          planId: activePlan.planId,
-          prevAssignments,
-          label: `${anonId}: ${fromClass}반 → ${targetClassNo}반`,
-        },
+        { planId: activePlan.planId, prevAssignments, label: summary },
       ]);
       setPlans((prev) => prev.map((p) => (p.planId === activePlan.planId ? updated : p)));
-
-      const sLabel = showRealNames ? roster[anonId]?.name ?? anonId : anonId;
-      setLastSwapToast(
-        `${sLabel}: ${fromClass}반 → ${targetClassNo}반 이동 · 균형 지수 ${updated.metrics.globalBalanceScore}`
-      );
+      appendAudit({
+        planId: activePlan.planId,
+        source: 'MOVE',
+        anonIds: [anonId],
+        summary,
+        reason: swapReasonDraft.trim() || undefined,
+      });
+      setLastSwapToast(`${summary} 이동 · 균형 지수 ${updated.metrics.globalBalanceScore}`);
     },
-    [activePlan, policy, roster, showRealNames, students]
+    [activePlan, appendAudit, policy, roster, showRealNames, students, swapReasonDraft]
   );
 
-  // 실행 취소 (Undo)
   const undoLastSwap = useCallback(() => {
     const last = undoStack[undoStack.length - 1];
     if (!last) return;
@@ -568,38 +952,59 @@ export function useClassBalance() {
     setPlans((prev) => prev.map((p) => (p.planId === last.planId ? restored : p)));
     setActivePlanId(last.planId);
     setUndoStack((prev) => prev.slice(0, -1));
+    appendAudit({
+      planId: last.planId,
+      source: 'UNDO',
+      anonIds: [],
+      summary: `실행 취소: ${last.label}`,
+    });
     setLastSwapToast(`실행 취소: ${last.label}`);
-  }, [plans, policy, students, undoStack]);
+  }, [appendAudit, plans, policy, students, undoStack]);
 
-  // IndexedDB 스냅샷 저장/복원/삭제
+  // IndexedDB 스냅샷
+  const buildCurrentSnapshot = useCallback(
+    (title: string): GradeBalanceSnapshot => ({
+      id: `snap-${Date.now()}`,
+      title: title.trim() || `${policy.gradeLabel} 반 편성 (${new Date().toLocaleDateString('ko-KR')})`,
+      savedAt: new Date().toISOString(),
+      policy,
+      students,
+      roster,
+      homonymGroups,
+      plans,
+      activePlanId,
+      auditLogs,
+    }),
+    [activePlanId, auditLogs, homonymGroups, plans, policy, roster, students]
+  );
+
   const saveCurrentSnapshot = useCallback(
     async (title: string) => {
-      const snapshot: GradeBalanceSnapshot = {
-        id: `snap-${Date.now()}`,
-        title: title.trim() || `${policy.gradeLabel} 반 편성 (${new Date().toLocaleDateString('ko-KR')})`,
-        savedAt: new Date().toISOString(),
-        policy,
-        students,
-        roster,
-        homonymGroups,
-        plans,
-        activePlanId,
-      };
+      const snapshot = buildCurrentSnapshot(title);
       await saveSnapshot(snapshot);
       const list = await listSnapshots();
       setSnapshots(list);
       setLastSwapToast(`스냅샷 저장 완료: ${snapshot.title}`);
     },
-    [activePlanId, homonymGroups, plans, policy, roster, students]
+    [buildCurrentSnapshot]
   );
 
   const restoreSnapshot = useCallback((snap: GradeBalanceSnapshot) => {
-    setPolicy(snap.policy);
+    const migratedPolicy: GradePolicy = {
+      ...snap.policy,
+      hardConstraints: {
+        ...snap.policy.hardConstraints,
+        twinGroupOverrides: snap.policy.hardConstraints.twinGroupOverrides ?? {},
+        balanceAcademicTiers: snap.policy.hardConstraints.balanceAcademicTiers ?? true,
+      },
+    };
+    setPolicy(migratedPolicy);
     setStudents(snap.students);
     setRoster(snap.roster);
     setHomonymGroups(snap.homonymGroups);
     setPlans(snap.plans);
     setActivePlanId(snap.activePlanId);
+    setAuditLogs(snap.auditLogs ?? []);
     setUndoStack([]);
     setZeroPiiConfirmed(true);
     setLastSwapToast(`스냅샷 복원 완료: ${snap.title}`);
@@ -611,34 +1016,73 @@ export function useClassBalance() {
     setSnapshots(list);
   }, []);
 
+  const exportEncryptedBackup = useCallback(
+    async (title: string, password: string): Promise<string> => {
+      const snap = buildCurrentSnapshot(title);
+      return encryptSnapshotBackup(snap, password);
+    },
+    [buildCurrentSnapshot]
+  );
+
+  const importEncryptedBackup = useCallback(
+    async (rawJson: string, password: string) => {
+      const snap = await decryptSnapshotBackup(rawJson, password);
+      restoreSnapshot(snap);
+      await saveSnapshot(snap);
+      const list = await listSnapshots();
+      setSnapshots(list);
+    },
+    [restoreSnapshot]
+  );
+
   return {
     students,
     studentMap,
     roster,
     homonymGroups,
+    twinGroups,
     datasetSource,
     datasetEncoding,
     importWarnings,
     zeroPiiConfirmed,
     setZeroPiiConfirmed,
+    pendingSpreadsheet,
+    pendingMapping,
+    mappingModalOpen,
+    setMappingModalOpen,
+    importSpreadsheetFile,
+    changePendingSheet,
+    confirmColumnMapping,
     policy,
     updatePolicyMeta,
     updateHardConstraints,
     updateSoftWeights,
+    setTwinGroupMode,
+    updateStudentConstraint,
+    toggleSeparatePair,
+    toggleKeepPair,
     solverMode,
     setSolverMode,
     apiKey,
+    apiKeyScope,
     updateApiKey,
     deepOptimization,
     setDeepOptimization,
+    exportOptions,
+    setExportOptions,
     plans,
     activePlan,
     activePlanId,
     setActivePlanId,
     showRealNames,
     setShowRealNames,
+    auditLogs,
+    swapReasonDraft,
+    setSwapReasonDraft,
     isParsingPolicy,
     isSolving,
+    solverProgress,
+    cancelOptimization,
     statusMessage,
     errorBanner,
     setErrorBanner,
@@ -648,15 +1092,17 @@ export function useClassBalance() {
     setLastSwapToast,
     undoStack,
     undoLastSwap,
-    importCsvFile,
     resetToSampleData,
     parsePolicyText,
     runOptimization,
+    autoRepairActivePlan,
     swapStudents,
     moveStudentToClass,
     snapshots,
     saveCurrentSnapshot,
     restoreSnapshot,
     removeSnapshot,
+    exportEncryptedBackup,
+    importEncryptedBackup,
   };
 }

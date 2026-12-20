@@ -14,6 +14,7 @@ import type {
 } from '../../types/classBalance';
 import { sanitizePolicyText } from '../privacy/gradeAnonymizer';
 import { buildVerifiedPlan, checkFeasibility } from '../solver/balanceVerifier';
+import { repairAssignmentLocally } from '../solver/localBalanceSolver';
 import { runStructuredInteraction } from './geminiClient';
 
 export interface Stage1ParseParams {
@@ -25,10 +26,6 @@ export interface Stage1ParseParams {
   naturalPolicyText: string;
 }
 
-/**
- * Stage 1: 자연어 반 편성 원칙 → 구조화 제약 JSON (thinking_level: minimal)
- * - 자연어 내 실명은 로컬에서 sanitizePolicyText로 S001~S300 / [동명이인]으로 치환 후 전송
- */
 export async function parseGradePolicyWithGemini(
   params: Stage1ParseParams
 ): Promise<{ parsed: GradePolicyParsed; sanitizedText: string }> {
@@ -50,6 +47,7 @@ export async function parseGradePolicyWithGemini(
 - maxSupportTier2PerClass (특수교육대상자 반당 최대 인원, 언급 없으면 null)
 - maxHighBehaviorPerClass (집중 생활지도 반당 최대 인원, 언급 없으면 null)
 - minPrevClassmates (이전 반 친구 최소 k명 이상 같은 반 유지 목표, 기본 2)
+- balanceAcademicTiers (학력 5단계 등급 상/중/하 반별 분포 균등화 여부)
 - softWeights (gender, academic, behavior, leader, prevClass, friendKeep 각 0~100)
 - parsedSummaryLines (교사 확인용 한국어 요약 문장 배열)
 
@@ -69,7 +67,7 @@ export async function parseGradePolicyWithGemini(
 }
 
 /**
- * Stage 2에 전달할 무식별 학생 벡터 경량화 (실명/로컬 메모 100% 배제)
+ * Stage 2에 전달할 무식별 학생 벡터 경량화 (실명/로컬 메모/고정사유 100% 배제)
  */
 export function buildAnonymizedPayloadVector(
   students: AnonymizedStudent[],
@@ -88,6 +86,10 @@ export function buildAnonymizedPayloadVector(
       leadFlag: s.leadFlag,
       ...(s.homonymGroupId ? { homonymGroupId: s.homonymGroupId } : {}),
       ...(s.twinGroupId ? { twinGroupId: s.twinGroupId } : {}),
+      ...(s.pinnedClass ? { pinnedClass: s.pinnedClass } : {}),
+      ...(s.excludedClasses && s.excludedClasses.length > 0
+        ? { excludedClasses: s.excludedClasses }
+        : {}),
       separateWith: s.separateWith,
       keepWith: s.keepWith,
     })),
@@ -106,8 +108,7 @@ export interface Stage2OptimizeParams {
 }
 
 /**
- * Stage 2: Gemini 3.5 Flash-Lite Python Code Execution 다목적 균형 최적화
- * - 3종 후보안(balanced, behaviorFirst, friendFirst) 생성 후 로컬 결정론적 검증기로 100% 재검산
+ * Stage 2: Gemini 3.5 Flash-Lite Python Code Execution + Hybrid Auto-Repair
  */
 export async function optimizeClassBalanceWithGemini(
   params: Stage2OptimizeParams
@@ -131,16 +132,18 @@ export async function optimizeClassBalanceWithGemini(
   const payload = buildAnonymizedPayloadVector(params.students, params.policy);
 
   const prompt = `반드시 Python code_execution으로 계층적 초기 배정 + 다중 재시작 지역 탐색(Simulated Annealing / Swap Search) 알고리즘을 실행해,
-모든 HARD 제약 위반이 정확히 0건이면서 반별 성비·학력평균·생활지도 가중치 합·리더 수의 분산을 최소화하는 3가지 후보안(balanced, behaviorFirst, friendFirst)을 생성해줘.
+모든 HARD 제약 위반이 정확히 0건이면서 반별 성비·학력평균 및 academicTier(1~5) 분포·생활지도 가중치 합·리더 수의 분산을 최소화하는 3가지 후보안(balanced, behaviorFirst, friendFirst)을 생성해줘.
 
 [필수 제약 규칙]
 1. 모든 학생 anonId를 정확히 1개 반("1"~"${params.policy.targetClassCount}")에 빠짐없이 배정.
-2. reduceCapForSupport가 true이면, supportTier>=2 학생 1명 배치 시 해당 반 유효 정원 = baseCap - (supportTier>=2 인원 × supportReductionPerStudent). 여기서 baseCap = math.ceil((총학생수 + 전체supportTier>=2인원 * supportReductionPerStudent) / 학급수). 모든 반 인원 <= 유효 정원.
-3. separateHomonyms가 true이면 동일 homonymGroupId 학생은 모두 다른 반 배치.
-4. separatePairs가 true이면 separateWith에 명시된 쌍(쌍둥이 포함)은 모두 다른 반 배치.
-5. maxSupportTier2PerClass / maxHighBehaviorPerClass가 null이 아니면 반당 해당 인원 이하로 제한.
-6. 실행 코드 내에서 모든 HARD 제약 assert 검사를 직접 통과한 결과만 JSON으로 반환해줘.
-7. 만약 수학적 모순으로 해가 불가능하면 feasible: false와 conflictReasons, suggestions를 보고해줘.
+2. pinnedClass가 지정된 학생은 반드시 해당 반에 고정 배치.
+3. excludedClasses가 지정된 학생은 해당 반들에 절대 배치 금지.
+4. reduceCapForSupport가 true이면, supportTier>=2 학생 1명 배치 시 해당 반 유효 정원 = baseCap - (supportTier>=2 인원 × supportReductionPerStudent). 여기서 baseCap = math.ceil((총학생수 + 전체supportTier>=2인원 * supportReductionPerStudent) / 학급수). 모든 반 인원 <= 유효 정원.
+5. separateHomonyms가 true이면 동일 homonymGroupId 학생은 모두 다른 반 배치.
+6. separatePairs가 true이면 separateWith에 명시된 쌍은 모두 다른 반 배치 (단, twinGroupOverrides에서 KEEP인 쌍둥이 그룹은 같은 반 배치).
+7. maxSupportTier2PerClass / maxHighBehaviorPerClass가 null이 아니면 반당 해당 인원 이하로 제한.
+8. 실행 코드 내에서 모든 HARD 제약 assert 검사를 직접 통과한 결과만 JSON으로 반환해줘.
+9. 만약 수학적 모순으로 해가 불가능하면 feasible: false와 conflictReasons, suggestions를 보고해줘.
 
 입력 데이터(익명 학생 벡터 & 제약):
 ${JSON.stringify(payload)}`;
@@ -174,7 +177,7 @@ ${JSON.stringify(payload)}`;
     };
   }
 
-  params.onProgress?.('balanceVerifier.ts 결정론적 재검산 수행 중...');
+  params.onProgress?.('balanceVerifier.ts 결정론적 재검산 & Hybrid 자동 수선 중...');
 
   const verifiedPlans: GradeAssignmentPlan[] = parsed.solutions.map((sol, idx) => {
     const numericAssignments: Record<number, string[]> = {};
@@ -182,7 +185,8 @@ ${JSON.stringify(payload)}`;
       const arr = sol.assignments[String(c)] ?? [];
       numericAssignments[c] = arr.map((id) => String(id).trim());
     }
-    return buildVerifiedPlan({
+
+    let plan = buildVerifiedPlan({
       planId: `gemini-${sol.strategyKey}-${idx}`,
       strategyKey: sol.strategyKey,
       strategyLabel: sol.strategyLabel,
@@ -193,6 +197,33 @@ ${JSON.stringify(payload)}`;
       policy: params.policy,
       note: sol.note ?? 'Gemini 3.5 Flash-Lite Python code_execution 산출',
     });
+
+    // Hybrid Auto-Repair: Gemini 결과에 위반이 남아 있으면 로컬 솔버가 즉시 수선
+    if (plan.hardViolations.length > 0) {
+      const origViolations = plan.hardViolations.length;
+      const repaired = repairAssignmentLocally(
+        numericAssignments,
+        params.students,
+        params.policy,
+        8000
+      );
+      const repairedPlan = buildVerifiedPlan({
+        planId: `gemini-hybrid-${sol.strategyKey}-${idx}`,
+        strategyKey: sol.strategyKey,
+        strategyLabel: sol.strategyLabel,
+        strategyDescription: sol.strategyDescription,
+        source: 'GEMINI_HYBRID',
+        classAssignments: repaired,
+        students: params.students,
+        policy: params.policy,
+        note: `Gemini 산출안(위반 ${origViolations}건) → 로컬 검증기 자동 수선 완료`,
+      });
+      if (repairedPlan.hardViolations.length <= plan.hardViolations.length) {
+        plan = repairedPlan;
+      }
+    }
+
+    return plan;
   });
 
   return {

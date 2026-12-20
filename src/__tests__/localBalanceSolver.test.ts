@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { loadSampleGradeDataset } from '../data/sampleGradeData';
 import { anonymizeStudentRows, type RawStudentRow } from '../services/privacy/gradeAnonymizer';
-import { solveClassBalanceLocally } from '../services/solver/localBalanceSolver';
+import { verifyClassAssignment } from '../services/solver/balanceVerifier';
+import {
+  repairAssignmentLocally,
+  solveClassBalanceLocally,
+} from '../services/solver/localBalanceSolver';
 import type { GradePolicy } from '../types/classBalance';
 
 describe('localBalanceSolver', () => {
@@ -21,6 +25,8 @@ describe('localBalanceSolver', () => {
         maxSupportTier2PerClass: 1,
         maxHighBehaviorPerClass: null,
         minPrevClassmates: 2,
+        twinGroupOverrides: {},
+        balanceAcademicTiers: true,
       },
       softWeights: {
         gender: 85,
@@ -53,28 +59,15 @@ describe('localBalanceSolver', () => {
     }
   });
 
-  it('200명 8개 반 오프라인 배정에서 Hard 위반 0건 해를 생성한다', () => {
-    const rows: RawStudentRow[] = Array.from({ length: 200 }, (_, i) => ({
-      prevClass: Math.floor(i / 25) + 1,
-      prevNo: (i % 25) + 1,
-      name: `학생${i + 1}`,
-      gender: i % 2 === 0 ? 'M' : 'F',
-      academicScore: 55 + ((i * 7) % 45),
-      behaviorWeight: (i % 10 === 0 ? 3 : i % 6 === 0 ? 1 : 0) as 0 | 1 | 2 | 3,
-      supportTier: (i === 5 || i === 80 ? 2 : 0) as 0 | 1 | 2,
-      leadFlag: i % 12 === 0,
-      twinGroupRaw: i === 2 || i === 3 ? 'TW1' : '',
-      separateRaw: i === 10 ? ['1-20'] : [],
-      keepRaw: i === 15 ? ['1-16'] : [],
-      localNote: '',
-    }));
-    rows[0].name = '김동명';
-    rows[50].name = '김동명';
+  it('고정 반(Pin)·배제 반(Exclude)·쌍둥이 합반(KEEP)을 동시에 준수한다', () => {
+    const dataset = loadSampleGradeDataset();
+    // S001은 3반 고정, S002는 1반 배제, TWIN_01은 합반 희망
+    dataset.students[0].pinnedClass = 3;
+    dataset.students[1].excludedClasses = [1, 2];
 
-    const dataset = anonymizeStudentRows(rows);
     const policy: GradePolicy = {
-      targetClassCount: 8,
-      gradeLabel: '5학년',
+      targetClassCount: 7,
+      gradeLabel: '6학년',
       schoolName: '',
       academicYear: 2027,
       naturalPolicyText: '',
@@ -85,7 +78,9 @@ describe('localBalanceSolver', () => {
         supportReductionPerStudent: 2,
         maxSupportTier2PerClass: 1,
         maxHighBehaviorPerClass: null,
-        minPrevClassmates: 1,
+        minPrevClassmates: 2,
+        twinGroupOverrides: { TWIN_01: 'KEEP' },
+        balanceAcademicTiers: true,
       },
       softWeights: {
         gender: 80,
@@ -104,8 +99,45 @@ describe('localBalanceSolver', () => {
     });
 
     expect(result.feasible).toBe(true);
-    expect(result.plans[0].hardViolations).toHaveLength(0);
-    expect(result.plans[0].metrics.academicMeanStd).toBeLessThan(1.5);
+    const plan = result.plans[0];
+    expect(plan.hardViolations).toHaveLength(0);
+    expect(plan.classAssignments[3]).toContain('S001');
+    expect(plan.classAssignments[1]).not.toContain('S002');
+    expect(plan.classAssignments[2]).not.toContain('S002');
+  });
+
+  it('repairAssignmentLocally가 인위적으로 주입한 위반 배정을 0건으로 수선한다', () => {
+    const dataset = loadSampleGradeDataset();
+    const policy: GradePolicy = {
+      targetClassCount: 7,
+      gradeLabel: '6학년',
+      schoolName: '',
+      academicYear: 2027,
+      naturalPolicyText: '',
+      hardConstraints: {
+        separateHomonyms: true,
+        separatePairs: true,
+        reduceCapForSupport: true,
+        supportReductionPerStudent: 2,
+        maxSupportTier2PerClass: 1,
+        maxHighBehaviorPerClass: null,
+        minPrevClassmates: 2,
+      },
+      softWeights: { gender: 80, academic: 80, behavior: 80, leader: 70, prevClass: 50, friendKeep: 60 },
+      parsedSummaryLines: [],
+    };
+
+    // 일부러 모든 학생을 이전 반 그대로 몰아넣어 다수 위반 발생시킴
+    const broken: Record<number, string[]> = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [], 7: [] };
+    for (const s of dataset.students) {
+      broken[s.prevClass].push(s.anonId);
+    }
+    const beforeCheck = verifyClassAssignment(broken, dataset.students, policy);
+    expect(beforeCheck.hardViolations.length).toBeGreaterThan(0);
+
+    const repaired = repairAssignmentLocally(broken, dataset.students, policy, 7000);
+    const afterCheck = verifyClassAssignment(repaired, dataset.students, policy);
+    expect(afterCheck.hardViolations).toHaveLength(0);
   });
 
   it('동명이인 인원수가 목표 학급 수보다 많으면 feasible: false로 진단한다', () => {

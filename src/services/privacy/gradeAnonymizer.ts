@@ -2,14 +2,17 @@ import Papa from 'papaparse';
 import type {
   AnonymizedStudent,
   BehaviorWeight,
+  CanonicalColumnField,
+  ColumnMapping,
   Gender,
   HomonymGroupSummary,
   ImportParseResult,
   LocalGradeRoster,
+  RawSpreadsheetData,
   SupportTier,
 } from '../../types/classBalance';
 
-const HEADER_ALIASES: Record<string, string[]> = {
+export const HEADER_ALIASES: Record<CanonicalColumnField, string[]> = {
   prevClass: ['이전반', '기존반', '현재반', '반', '학급', 'prevclass', 'prev_class', 'class'],
   prevNo: ['번호', '이전번호', '학번', '출석번호', 'prevno', 'prev_no', 'no', 'number'],
   name: ['성명', '이름', '학생명', 'name', 'student_name'],
@@ -21,6 +24,9 @@ const HEADER_ALIASES: Record<string, string[]> = {
   twinGroup: ['쌍둥이', '쌍둥이그룹', 'twin', 'twingroup', 'twin_group'],
   separateWith: ['분리', '분리대상', '갈등', '분리학생', 'separate', 'separatewith', 'separate_with'],
   keepWith: ['희망짝', '친한친구', '유지', '동반', 'keep', 'keepwith', 'keep_with', 'friends'],
+  pinnedClass: ['고정반', '지정반', '배정반고정', 'pin', 'pinnedclass', 'pinned_class'],
+  excludedClasses: ['배제반', '제외반', '불가반', '금지반', 'exclude', 'excludedclasses', 'excluded_classes'],
+  transferOut: ['전출', '전출예정', '전학', 'transfer', 'transferout', 'transfer_out'],
   localNote: ['비고', '메모', '특이사항', '참고', 'note', 'memo'],
 };
 
@@ -29,17 +35,45 @@ function normalizeHeaderKey(raw: string): string {
     .replace(/^\uFEFF/, '')
     .trim()
     .toLowerCase()
-    .replace(/[\s\-_()[\]]+/g, '');
+    .replace(/[\s\-_()[\]·/]+/g, '');
 }
 
-function resolveField(header: string): string | null {
+function resolveField(header: string): CanonicalColumnField | null {
   const norm = normalizeHeaderKey(header);
-  for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
+  for (const [field, aliases] of Object.entries(HEADER_ALIASES) as Array<[CanonicalColumnField, string[]]>) {
     if (aliases.some((alias) => normalizeHeaderKey(alias) === norm)) {
       return field;
     }
   }
   return null;
+}
+
+/**
+ * 헤더 배열에서 자동 컬럼 매핑 추론
+ */
+export function autoDetectColumnMapping(
+  headers: string[],
+  savedPreset?: ColumnMapping
+): ColumnMapping {
+  const mapping: ColumnMapping = {};
+  const headerSet = new Set(headers);
+
+  // 저장된 프리셋 중 현재 헤더에 정확히 존재하는 항목 우선 복원
+  if (savedPreset) {
+    for (const [field, colName] of Object.entries(savedPreset) as Array<[CanonicalColumnField, string]>) {
+      if (colName && headerSet.has(colName)) {
+        mapping[field] = colName;
+      }
+    }
+  }
+
+  for (const header of headers) {
+    const resolved = resolveField(header);
+    if (resolved && !mapping[resolved]) {
+      mapping[resolved] = header;
+    }
+  }
+  return mapping;
 }
 
 function parseGender(raw: string): Gender {
@@ -83,12 +117,12 @@ function parseSupportTier(raw: string): SupportTier {
 function parseBooleanFlag(raw: string): boolean {
   const v = raw.trim().toLowerCase();
   if (!v) return false;
-  return ['1', 'y', 'yes', 'true', 'o', '리더', '임원', '반장', '부반장', '가능', '예', '있음', '✓'].some(
-    (token) => v === token || v.includes('리더') || v.includes('임원') || v.includes('반장')
+  return ['1', 'y', 'yes', 'true', 'o', '리더', '임원', '반장', '부반장', '가능', '예', '있음', '✓', '전출'].some(
+    (token) => v === token || v.includes('리더') || v.includes('임원') || v.includes('반장') || v.includes('전출')
   );
 }
 
-function scoreToTier(score: number): 1 | 2 | 3 | 4 | 5 {
+export function scoreToTier(score: number): 1 | 2 | 3 | 4 | 5 {
   if (score >= 90) return 5;
   if (score >= 80) return 4;
   if (score >= 70) return 3;
@@ -101,7 +135,6 @@ function parseAcademicScore(raw: string): number {
   if (!v) return 75;
   const num = Number(v);
   if (!Number.isNaN(num)) {
-    // 1~5 등급제로 입력된 경우 점수로 환산
     if (num >= 1 && num <= 5 && !v.includes('.')) {
       const tierMap: Record<number, number> = { 1: 50, 2: 65, 3: 75, 4: 85, 5: 95 };
       return tierMap[num] ?? 75;
@@ -130,6 +163,15 @@ function splitRefs(raw: string): string[] {
     .split(/[,;/|]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function parseClassList(raw: string): number[] {
+  if (!raw || !raw.trim()) return [];
+  const nums = raw
+    .split(/[,;/|\s]+/)
+    .map((s) => Number(s.replace(/[^0-9]/g, '')))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 30);
+  return Array.from(new Set(nums));
 }
 
 export function formatAnonId(index1Based: number): string {
@@ -174,6 +216,9 @@ export interface RawStudentRow {
   separateRaw: string[];
   keepRaw: string[];
   localNote: string;
+  pinnedClass?: number;
+  excludedClasses?: number[];
+  transferOut?: boolean;
 }
 
 /**
@@ -187,7 +232,6 @@ export function anonymizeStudentRows(
   const roster: LocalGradeRoster = {};
   const students: AnonymizedStudent[] = [];
 
-  // 1) 이름별 카운트 (동명이인 검출)
   const nameToAnonIds = new Map<string, string[]>();
   const classNoToAnonId = new Map<string, string>();
   const twinGroupToAnonIds = new Map<string, string[]>();
@@ -239,6 +283,11 @@ export function anonymizeStudentRows(
       leadFlag: row.leadFlag,
       separateWith: [],
       keepWith: [],
+      ...(row.pinnedClass && row.pinnedClass >= 1 ? { pinnedClass: row.pinnedClass } : {}),
+      ...(row.excludedClasses && row.excludedClasses.length > 0
+        ? { excludedClasses: row.excludedClasses }
+        : {}),
+      ...(row.transferOut ? { transferOut: true } : {}),
     });
 
     pendingSeparate.set(anonId, row.separateRaw);
@@ -248,7 +297,7 @@ export function anonymizeStudentRows(
   const studentById = new Map<string, AnonymizedStudent>();
   for (const s of students) studentById.set(s.anonId, s);
 
-  // 2) 동명이인 그룹 생성 (2명 이상인 이름만)
+  // 동명이인 그룹 생성 (2명 이상)
   const homonymGroups: HomonymGroupSummary[] = [];
   let homonymIdx = 1;
   for (const [displayName, ids] of nameToAnonIds.entries()) {
@@ -267,7 +316,7 @@ export function anonymizeStudentRows(
     }
   }
 
-  // 3) 쌍둥이 그룹 부여 & 상호 분리 페어 등록
+  // 쌍둥이 그룹 부여 (기본: separateWith 상호 등록, 정책 오버라이드로 KEEP 전환 가능)
   let twinIdx = 1;
   let twinPairCount = 0;
   for (const [, ids] of twinGroupToAnonIds.entries()) {
@@ -292,7 +341,6 @@ export function anonymizeStudentRows(
     }
   }
 
-  // 4) 참조 해석 헬퍼 (S001 / "1-5" / "1-05" / 유일한 실명)
   const resolveRef = (token: string, ownerAnonId: string): string | null => {
     const t = token.trim();
     if (!t) return null;
@@ -317,7 +365,6 @@ export function anonymizeStudentRows(
     return null;
   };
 
-  // 분리 페어(양방향) 적용
   for (const [ownerAnonId, refs] of pendingSeparate.entries()) {
     const owner = studentById.get(ownerAnonId);
     if (!owner) continue;
@@ -334,7 +381,6 @@ export function anonymizeStudentRows(
     }
   }
 
-  // 희망짝(양방향) 적용 — 분리 대상과 충돌하면 경고 후 제외
   for (const [ownerAnonId, refs] of pendingKeep.entries()) {
     const owner = studentById.get(ownerAnonId);
     if (!owner) continue;
@@ -352,7 +398,6 @@ export function anonymizeStudentRows(
     }
   }
 
-  // 통계 집계
   const pairSet = new Set<string>();
   let supportTier2Count = 0;
   for (const s of students) {
@@ -377,48 +422,31 @@ export function anonymizeStudentRows(
 }
 
 /**
- * CSV 텍스트를 파싱하여 익명화된 학년 데이터셋으로 변환
+ * 컬럼 매핑을 적용해 원본 행 배열을 익명 데이터셋으로 변환
  */
-export function parseGradeCsvText(
-  csvText: string,
+export function buildImportResultFromMappedRows(
+  rawRows: Record<string, string>[],
+  mapping: ColumnMapping,
   detectedEncoding: 'UTF-8' | 'EUC-KR' = 'UTF-8'
 ): ImportParseResult {
-  const parsed = Papa.parse<Record<string, string>>(csvText.replace(/^\uFEFF/, ''), {
-    header: true,
-    skipEmptyLines: 'greedy',
-    transformHeader: (h) => h.trim(),
-  });
-
-  if (parsed.errors.length > 0 && parsed.data.length === 0) {
-    throw new Error(`CSV 파싱 오류: ${parsed.errors[0].message}`);
+  if (!mapping.name && !mapping.prevNo) {
+    throw new Error('[성명] 또는 [번호] 컬럼을 최소 1개 이상 매핑해야 합니다.');
   }
 
-  const headerMap = new Map<string, string>();
-  const fields = parsed.meta.fields ?? [];
-  for (const field of fields) {
-    const resolved = resolveField(field);
-    if (resolved && !headerMap.has(resolved)) {
-      headerMap.set(resolved, field);
-    }
-  }
-
-  if (!headerMap.has('name') && !headerMap.has('prevNo')) {
-    throw new Error(
-      'CSV 헤더에서 [성명] 또는 [번호] 컬럼을 찾지 못했습니다. (지원: 이전반, 번호, 성명, 성별, 학력, 생활지도, 지원, 리더, 쌍둥이, 분리대상, 희망짝)'
-    );
-  }
-
-  const getCell = (row: Record<string, string>, canonical: string): string => {
-    const actualHeader = headerMap.get(canonical);
+  const getCell = (row: Record<string, string>, canonical: CanonicalColumnField): string => {
+    const actualHeader = mapping[canonical];
     return actualHeader ? String(row[actualHeader] ?? '').trim() : '';
   };
 
-  const rows: RawStudentRow[] = parsed.data
-    .map((row, idx) => {
+  const rows: RawStudentRow[] = rawRows
+    .map((row, idx): RawStudentRow | null => {
       const name = getCell(row, 'name');
       const prevClassRaw = getCell(row, 'prevClass');
       const prevNoRaw = getCell(row, 'prevNo');
       if (!name && !prevNoRaw) return null;
+
+      const pinNum = Number(getCell(row, 'pinnedClass').replace(/[^0-9]/g, ''));
+      const excluded = parseClassList(getCell(row, 'excludedClasses'));
 
       return {
         prevClass: Number(prevClassRaw.replace(/[^0-9]/g, '')) || 1,
@@ -433,7 +461,10 @@ export function parseGradeCsvText(
         separateRaw: splitRefs(getCell(row, 'separateWith')),
         keepRaw: splitRefs(getCell(row, 'keepWith')),
         localNote: getCell(row, 'localNote'),
-      } satisfies RawStudentRow;
+        pinnedClass: pinNum >= 1 ? pinNum : undefined,
+        excludedClasses: excluded.length > 0 ? excluded : undefined,
+        transferOut: parseBooleanFlag(getCell(row, 'transferOut')) || undefined,
+      };
     })
     .filter((r): r is RawStudentRow => r !== null);
 
@@ -442,6 +473,55 @@ export function parseGradeCsvText(
   }
 
   return anonymizeStudentRows(rows, detectedEncoding);
+}
+
+/**
+ * CSV 텍스트에서 RawSpreadsheetData 추출 (컬럼 매핑 UI용)
+ */
+export function extractRawCsvSpreadsheet(
+  csvText: string,
+  fileName: string,
+  detectedEncoding: 'UTF-8' | 'EUC-KR' = 'UTF-8'
+): RawSpreadsheetData {
+  const parsed = Papa.parse<Record<string, string>>(csvText.replace(/^\uFEFF/, ''), {
+    header: true,
+    skipEmptyLines: 'greedy',
+    transformHeader: (h) => h.trim(),
+  });
+
+  if (parsed.errors.length > 0 && parsed.data.length === 0) {
+    throw new Error(`CSV 파싱 오류: ${parsed.errors[0].message}`);
+  }
+
+  const headers = (parsed.meta.fields ?? []).filter(Boolean);
+  return {
+    fileName,
+    sheetNames: ['CSV'],
+    selectedSheet: 'CSV',
+    headers,
+    rows: parsed.data,
+    detectedEncoding,
+    fileType: 'CSV',
+  };
+}
+
+/**
+ * CSV 텍스트를 즉시 파싱 (자동 헤더 매핑)
+ */
+export function parseGradeCsvText(
+  csvText: string,
+  detectedEncoding: 'UTF-8' | 'EUC-KR' = 'UTF-8'
+): ImportParseResult {
+  const raw = extractRawCsvSpreadsheet(csvText, 'upload.csv', detectedEncoding);
+  const mapping = autoDetectColumnMapping(raw.headers);
+
+  if (!mapping.name && !mapping.prevNo) {
+    throw new Error(
+      'CSV 헤더에서 [성명] 또는 [번호] 컬럼을 찾지 못했습니다. 컬럼 매핑 창에서 직접 연결해 주세요.'
+    );
+  }
+
+  return buildImportResultFromMappedRows(raw.rows, mapping, detectedEncoding);
 }
 
 /**
@@ -459,17 +539,13 @@ export async function parseGradeCsvFile(file: File): Promise<ImportParseResult> 
  */
 export function sanitizePolicyText(text: string, roster: LocalGradeRoster): string {
   let sanitized = text;
-  // 주민등록번호 마스킹
   sanitized = sanitized.replace(/\d{6}-\d{7}/g, '[MASKED_ID]');
-  // 전화번호 마스킹
   sanitized = sanitized.replace(/01[016789]-?\d{3,4}-?\d{4}/g, '[MASKED_PHONE]');
 
-  // 긴 이름부터 치환 (부분 문자열 오매칭 방지)
   const entries = Object.values(roster)
     .filter((e) => e.name.length >= 2)
     .sort((a, b) => b.name.length - a.name.length);
 
-  // 동명이인이 아닌 유일한 이름만 anonId로 매핑, 동명이인은 [동명이인]으로 치환
   const nameCounts = new Map<string, number>();
   for (const e of entries) {
     nameCounts.set(e.name, (nameCounts.get(e.name) ?? 0) + 1);
@@ -488,7 +564,6 @@ export function sanitizePolicyText(text: string, roster: LocalGradeRoster): stri
 
 /**
  * API 전송 직전 Zero-PII 단언 검증기
- * - 페이로드 문자열 안에 실명이 단 1건이라도 포함되어 있으면 즉시 차단 신호 반환
  */
 export function assertZeroPiiPayload(
   payloadText: string,
@@ -503,7 +578,6 @@ export function assertZeroPiiPayload(
     }
   }
 
-  // 주민등록번호 패턴 검출
   const rrnMatches = payloadText.match(/\d{6}-\d{7}/g);
   if (rrnMatches) {
     for (const m of rrnMatches) leakedTokens.add(m);

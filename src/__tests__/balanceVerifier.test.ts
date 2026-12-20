@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { verifyClassAssignment } from '../services/solver/balanceVerifier';
+import { checkFeasibility, verifyClassAssignment } from '../services/solver/balanceVerifier';
 import type { AnonymizedStudent, GradePolicy } from '../types/classBalance';
 
 const basePolicy: GradePolicy = {
@@ -16,21 +16,20 @@ const basePolicy: GradePolicy = {
     maxSupportTier2PerClass: null,
     maxHighBehaviorPerClass: null,
     minPrevClassmates: 1,
+    twinGroupOverrides: {},
+    balanceAcademicTiers: true,
   },
   softWeights: { gender: 80, academic: 80, behavior: 80, leader: 80, prevClass: 50, friendKeep: 50 },
   parsedSummaryLines: [],
 };
 
 function makeStudents(): AnonymizedStudent[] {
-  // 총 10명, 2개 반, 특수교육 1명(감축 2명)
-  // baseCap = ceil((10 + 2) / 2) = 6
-  // 특수교육 배치 반 유효 정원 = 6 - 2 = 4, 일반 반 = 6
   return Array.from({ length: 10 }, (_, idx) => ({
     anonId: `S${String(idx + 1).padStart(3, '0')}`,
     prevClass: idx < 5 ? 1 : 2,
     gender: idx % 2 === 0 ? 'M' : 'F',
     academicScore: 70 + idx,
-    academicTier: 3,
+    academicTier: (idx < 2 ? 2 : idx < 6 ? 3 : 4) as 1 | 2 | 3 | 4 | 5,
     behaviorWeight: idx === 1 ? 2 : 0,
     supportTier: idx === 0 ? 2 : 0,
     leadFlag: idx === 2 || idx === 3,
@@ -43,7 +42,6 @@ function makeStudents(): AnonymizedStudent[] {
 describe('balanceVerifier', () => {
   it('특수교육대상자 배치 반 정원 2명 감축 규칙 위반을 정확히 탐지한다', () => {
     const students = makeStudents();
-    // 1반에 특수교육(S001) + 4명 = 5명 (유효정원 4명 초과!)
     const result = verifyClassAssignment(
       {
         1: ['S001', 'S002', 'S003', 'S005', 'S007'],
@@ -63,8 +61,6 @@ describe('balanceVerifier', () => {
 
   it('동명이인 및 갈등 쌍 동일 반 배치 위반을 100% 탐지한다', () => {
     const students = makeStudents();
-    // 1반: S001 포함 4명 (정원OK), 단 S005/S006(동명이인) 함께 배치
-    // 2반: S007/S008(갈등 쌍) 함께 배치
     const result = verifyClassAssignment(
       {
         1: ['S001', 'S003', 'S005', 'S006'],
@@ -80,12 +76,75 @@ describe('balanceVerifier', () => {
     expect(result.metrics.keptPairTotalCount).toBe(1);
   });
 
-  it('모든 Hard 제약을 통과하면 위반 0건을 반환한다', () => {
+  it('고정 반(Pin) 및 배제 반(Exclude) 위반과 불가능 조건을 정확히 탐지한다', () => {
+    const students = makeStudents();
+    students[2].pinnedClass = 2;
+    students[3].excludedClasses = [2];
+
+    const result = verifyClassAssignment(
+      {
+        1: ['S001', 'S003', 'S005', 'S007'],
+        2: ['S002', 'S004', 'S006', 'S008', 'S009', 'S010'],
+      },
+      students,
+      basePolicy
+    );
+
+    const types = result.hardViolations.map((v) => v.type).sort();
+    expect(types).toContain('PINNED_CLASS_MISMATCH');
+    expect(types).toContain('EXCLUDED_CLASS_ASSIGNED');
+
+    // 모든 반 배제 모순
+    students[9].excludedClasses = [1, 2];
+    const feas = checkFeasibility(students, basePolicy);
+    expect(feas.feasible).toBe(false);
+    expect(feas.reasons.some((r) => r.includes('배제'))).toBe(true);
+  });
+
+  it('쌍둥이 합반(KEEP) 오버라이드 정책을 정확히 검증한다', () => {
+    const students = makeStudents();
+    students[6].twinGroupId = 'TWIN_01';
+    students[7].twinGroupId = 'TWIN_01';
+
+    const keepPolicy: GradePolicy = {
+      ...basePolicy,
+      hardConstraints: {
+        ...basePolicy.hardConstraints,
+        twinGroupOverrides: { TWIN_01: 'KEEP' },
+      },
+    };
+
+    // 서로 다른 반에 있으면 TWIN_KEEP_BROKEN
+    const broken = verifyClassAssignment(
+      {
+        1: ['S001', 'S003', 'S005', 'S007'],
+        2: ['S002', 'S004', 'S006', 'S008', 'S009', 'S010'],
+      },
+      students,
+      keepPolicy
+    );
+    expect(broken.hardViolations.some((v) => v.type === 'TWIN_KEEP_BROKEN')).toBe(true);
+
+    // 같은 반에 있으면 위반 0건
+    const ok = verifyClassAssignment(
+      {
+        1: ['S001', 'S003', 'S007', 'S008'],
+        2: ['S002', 'S004', 'S005', 'S009', 'S010', 'S006'],
+      },
+      students,
+      keepPolicy
+    );
+    // S005/S006은 동명이인이므로 한 명씩 분리 배치 확인
+    expect(ok.hardViolations.some((v) => v.type === 'TWIN_KEEP_BROKEN')).toBe(false);
+    expect(ok.hardViolations.some((v) => v.type === 'SEPARATE_PAIR_SAME_CLASS')).toBe(false);
+  });
+
+  it('모든 Hard 제약을 통과하면 위반 0건과 학력 5등급 분포를 반환한다', () => {
     const students = makeStudents();
     const result = verifyClassAssignment(
       {
-        1: ['S001', 'S003', 'S005', 'S007'], // 4명 (특수교육 1명 → 유효정원 4)
-        2: ['S002', 'S004', 'S006', 'S008', 'S009', 'S010'], // 6명 (유효정원 6)
+        1: ['S001', 'S003', 'S005', 'S007'],
+        2: ['S002', 'S004', 'S006', 'S008', 'S009', 'S010'],
       },
       students,
       basePolicy
@@ -93,6 +152,7 @@ describe('balanceVerifier', () => {
 
     expect(result.hardViolations).toHaveLength(0);
     expect(result.metrics.totalViolations).toBe(0);
+    expect(result.metrics.academicTierSpread).toBeGreaterThanOrEqual(0);
     expect(result.metrics.globalBalanceScore).toBeGreaterThan(0);
   });
 });

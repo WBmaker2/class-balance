@@ -11,6 +11,7 @@ export const gradePolicyParsedSchema = z.object({
   maxSupportTier2PerClass: z.number().int().min(1).max(10).nullable().default(null),
   maxHighBehaviorPerClass: z.number().int().min(1).max(15).nullable().default(null),
   minPrevClassmates: z.number().int().min(0).max(5).default(2),
+  balanceAcademicTiers: z.boolean().default(true),
   softWeights: z.object({
     gender: z.number().min(0).max(100),
     academic: z.number().min(0).max(100),
@@ -51,6 +52,10 @@ export const gradePolicyJsonSchema: Record<string, unknown> = {
     minPrevClassmates: {
       type: 'integer',
       description: '이전 반 친구 최소 k명 이상 같은 반 유지 목표 (0~5)',
+    },
+    balanceAcademicTiers: {
+      type: 'boolean',
+      description: '학력 5단계 구간(상/중/하) 반별 분포 균등화 여부',
     },
     softWeights: {
       type: 'object',

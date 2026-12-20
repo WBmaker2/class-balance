@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Columns3,
   Download,
   FileSpreadsheet,
   Lock,
@@ -16,19 +17,23 @@ import type {
   AnonymizedStudent,
   HomonymGroupSummary,
   LocalGradeRoster,
+  TwinGroupMode,
+  TwinGroupSummary,
 } from '../types/classBalance';
 
 interface GradeImportPanelProps {
   students: AnonymizedStudent[];
   roster: LocalGradeRoster;
   homonymGroups: HomonymGroupSummary[];
-  datasetSource: 'SAMPLE' | 'CSV';
+  twinGroups: TwinGroupSummary[];
+  datasetSource: 'SAMPLE' | 'CSV' | 'XLSX';
   datasetEncoding: 'UTF-8' | 'EUC-KR';
   warnings: string[];
   zeroPiiConfirmed: boolean;
   onConfirmZeroPii: (confirmed: boolean) => void;
-  onUploadCsv: (file: File) => Promise<boolean>;
+  onUploadFile: (file: File, forceOpenMapping?: boolean) => Promise<boolean>;
   onResetSample: () => void;
+  onSetTwinGroupMode: (groupId: string, mode: TwinGroupMode) => void;
   showRealNames: boolean;
 }
 
@@ -36,22 +41,26 @@ export function GradeImportPanel({
   students,
   roster,
   homonymGroups,
+  twinGroups,
   datasetSource,
   datasetEncoding,
   warnings,
   zeroPiiConfirmed,
   onConfirmZeroPii,
-  onUploadCsv,
+  onUploadFile,
   onResetSample,
+  onSetTwinGroupMode,
   showRealNames,
 }: GradeImportPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mappingInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
 
   const supportTier2Count = students.filter((s) => s.supportTier >= 2).length;
   const supportTier1Count = students.filter((s) => s.supportTier === 1).length;
   const leaderCount = students.filter((s) => s.leadFlag).length;
-  const twinGroups = new Set(students.map((s) => s.twinGroupId).filter(Boolean)).size;
+  const pinnedCount = students.filter((s) => s.pinnedClass !== undefined).length;
+  const transferCount = students.filter((s) => s.transferOut).length;
   const sepPairSet = new Set<string>();
   const keepPairSet = new Set<string>();
   for (const s of students) {
@@ -66,9 +75,9 @@ export function GradeImportPanel({
   const maleCount = students.filter((s) => s.gender === 'M').length;
   const femaleCount = students.length - maleCount;
 
-  const handleFile = async (file: File | undefined) => {
+  const handleFile = async (file: File | undefined, forceMapping = false) => {
     if (!file) return;
-    await onUploadCsv(file);
+    await onUploadFile(file, forceMapping);
   };
 
   const handleDownloadTemplate = () => {
@@ -76,7 +85,6 @@ export function GradeImportPanel({
     triggerTextDownload(csv, 'class-balance_샘플_기초자료_210명.csv', 'text/csv;charset=utf-8');
   };
 
-  // API 전송용 익명 페이로드 미리보기 (상위 3건)
   const sampleVectorPreview = students.slice(0, 3).map((s) => ({
     anonId: s.anonId,
     prevClass: s.prevClass,
@@ -87,13 +95,15 @@ export function GradeImportPanel({
     supportTier: s.supportTier,
     leadFlag: s.leadFlag,
     ...(s.homonymGroupId ? { homonymGroupId: s.homonymGroupId } : {}),
+    ...(s.pinnedClass ? { pinnedClass: s.pinnedClass } : {}),
+    ...(s.excludedClasses?.length ? { excludedClasses: s.excludedClasses } : {}),
     separateWith: s.separateWith,
     keepWith: s.keepWith,
   }));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      {/* 좌측: CSV 업로드 & 기본 통계 */}
+      {/* 좌측: CSV/XLSX 업로드 & 기본 통계 */}
       <div className="lg:col-span-5 space-y-4">
         <div
           onDragOver={(e) => {
@@ -115,10 +125,20 @@ export function GradeImportPanel({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
+            accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             className="hidden"
             onChange={(e) => {
-              void handleFile(e.target.files?.[0]);
+              void handleFile(e.target.files?.[0], false);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={mappingInputRef}
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            className="hidden"
+            onChange={(e) => {
+              void handleFile(e.target.files?.[0], true);
               e.target.value = '';
             }}
           />
@@ -126,10 +146,11 @@ export function GradeImportPanel({
             <Upload className="h-6 w-6" />
           </div>
           <h3 className="mt-3 text-sm font-semibold text-slate-900">
-            학년 기초자료 CSV 업로드 (UTF-8 / EUC-KR 자동 감지)
+            기초자료 Excel(.xlsx/.xls) · CSV 업로드
           </h3>
           <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-            파일을 끌어놓거나 선택하세요. 실명은 업로드 즉시 브라우저 메모리에서만 <code>S001~S300</code>으로 분리됩니다.
+            UTF-8 / EUC-KR 자동 감지 및 엑셀 시트·컬럼 매핑 지원.<br />
+            실명은 업로드 즉시 브라우저 메모리에서만 <code>S001~S300</code>으로 분리됩니다.
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
@@ -138,15 +159,23 @@ export function GradeImportPanel({
               className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
             >
               <FileSpreadsheet className="h-3.5 w-3.5" />
-              CSV 파일 선택
+              엑셀·CSV 선택
+            </button>
+            <button
+              type="button"
+              onClick={() => mappingInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+            >
+              <Columns3 className="h-3.5 w-3.5" />
+              수동 매핑 열기
             </button>
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <Download className="h-3.5 w-3.5" />
-              샘플 양식 다운로드
+              샘플 CSV
             </button>
             <button
               type="button"
@@ -158,7 +187,7 @@ export function GradeImportPanel({
             </button>
           </div>
           <p className="mt-3 text-[11px] text-slate-400">
-            지원 컬럼: 이전반, 번호, 성명, 성별, 학력, 생활지도(0~3), 지원(0~2), 리더, 쌍둥이, 분리대상, 희망짝, 비고
+            지원: 이전반, 번호, 성명, 성별, 학력, 생활지도, 지원, 리더, 쌍둥이, 분리대상, 희망짝, 고정반, 배제반, 전출, 비고
           </p>
         </div>
 
@@ -170,7 +199,7 @@ export function GradeImportPanel({
               불러온 기초자료 현황
             </h4>
             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
-              {datasetSource === 'SAMPLE' ? '모의 데이터' : '업로드 CSV'} · {datasetEncoding}
+              {datasetSource === 'SAMPLE' ? '모의 데이터' : datasetSource} · {datasetEncoding}
             </span>
           </div>
           <dl className="grid grid-cols-3 gap-2 text-center tabular-nums">
@@ -195,7 +224,7 @@ export function GradeImportPanel({
             <div className="rounded-xl bg-rose-50 p-2.5">
               <dt className="text-[11px] text-rose-700">분리 페어</dt>
               <dd className="text-base font-bold text-rose-900">
-                {sepPairSet.size}쌍 <span className="text-[10px] font-normal">(쌍둥이 {twinGroups})</span>
+                {sepPairSet.size}쌍 <span className="text-[10px] font-normal">(쌍둥이 {twinGroups.length})</span>
               </dd>
             </div>
             <div className="rounded-xl bg-emerald-50 p-2.5">
@@ -205,9 +234,11 @@ export function GradeImportPanel({
               </dd>
             </div>
           </dl>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-500 px-1">
-            <span>리더십 플래그: {leaderCount}명</span>
-            <span>희망 짝(keepWith): {keepPairSet.size}쌍</span>
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+            <span>리더: {leaderCount}명</span>
+            <span>고정(Pin): {pinnedCount}명</span>
+            <span>전출예정: {transferCount}명</span>
+            <span>희망짝: {keepPairSet.size}쌍</span>
           </div>
         </div>
 
@@ -226,7 +257,7 @@ export function GradeImportPanel({
         )}
       </div>
 
-      {/* 우측: 동명이인 자동 검출 리포트 & Zero-PII 확인 게이트 */}
+      {/* 우측: 동명이인 · 쌍둥이 정책 · Zero-PII 확인 게이트 */}
       <div className="lg:col-span-7 space-y-4">
         {/* 동명이인 검출 리포트 */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -235,11 +266,11 @@ export function GradeImportPanel({
               동명이인 자동 검출 리포트 ({homonymGroups.length}그룹)
             </h4>
             <span className="text-[11px] text-slate-500">
-              API에는 그룹 코드(<code>HOMONYM_xx</code>)와 익명 ID만 전송됩니다
+              API에는 <code>HOMONYM_xx</code>와 익명 ID만 전송됩니다
             </span>
           </div>
           {homonymGroups.length === 0 ? (
-            <div className="rounded-xl bg-slate-50 py-5 text-center text-xs text-slate-500">
+            <div className="rounded-xl bg-slate-50 py-4 text-center text-xs text-slate-500">
               검출된 동명이인이 없습니다.
             </div>
           ) : (
@@ -254,7 +285,7 @@ export function GradeImportPanel({
                       {grp.groupId}
                     </span>
                     <span className="text-[11px] font-medium text-amber-700">
-                      {grp.memberAnonIds.length}명 전원 분리 대상
+                      {grp.memberAnonIds.length}명 전원 분리
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -266,9 +297,7 @@ export function GradeImportPanel({
                           className="inline-flex items-center gap-1 rounded-lg bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-slate-800"
                         >
                           <code className="font-mono text-amber-800">{id}</code>
-                          {showRealNames && entry && (
-                            <span className="font-medium">{entry.name}</span>
-                          )}
+                          {showRealNames && entry && <span className="font-medium">{entry.name}</span>}
                           {entry && (
                             <span className="text-slate-400">
                               ({entry.prevClass}-{String(entry.prevNo).padStart(2, '0')})
@@ -283,6 +312,72 @@ export function GradeImportPanel({
             </div>
           )}
         </div>
+
+        {/* 쌍둥이 그룹별 분리/합반 오버라이드 */}
+        {twinGroups.length > 0 && (
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h4 className="text-sm font-semibold text-slate-900">
+                쌍둥이 그룹별 배치 정책 ({twinGroups.length}그룹 · 기본 분리)
+              </h4>
+              <span className="text-[11px] text-slate-500">
+                학부모 요청 시 그룹별로 합반 전환 가능
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {twinGroups.map((tg) => (
+                <div
+                  key={tg.groupId}
+                  className="rounded-xl border border-purple-200 bg-purple-50/40 p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-purple-900">
+                      {tg.groupId}
+                    </span>
+                    <div className="inline-flex rounded-lg border border-purple-200 bg-white p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => onSetTwinGroupMode(tg.groupId, 'SEPARATE')}
+                        className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                          tg.mode === 'SEPARATE'
+                            ? 'bg-purple-600 text-white'
+                            : 'text-purple-700 hover:bg-purple-50'
+                        }`}
+                      >
+                        분리
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSetTwinGroupMode(tg.groupId, 'KEEP')}
+                        className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                          tg.mode === 'KEEP'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-indigo-700 hover:bg-indigo-50'
+                        }`}
+                      >
+                        합반 희망
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {tg.memberAnonIds.map((id) => {
+                      const entry = roster[id];
+                      return (
+                        <span
+                          key={id}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white border border-purple-200 px-2 py-0.5 text-[11px] text-slate-800"
+                        >
+                          <code className="font-mono text-purple-800">{id}</code>
+                          {showRealNames && entry && <span className="font-medium">{entry.name}</span>}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Zero-PII 확인 게이트 */}
         <div
@@ -301,18 +396,14 @@ export function GradeImportPanel({
                     : 'bg-indigo-100 text-indigo-700'
                 }`}
               >
-                {zeroPiiConfirmed ? (
-                  <ShieldCheck className="h-5 w-5" />
-                ) : (
-                  <Lock className="h-5 w-5" />
-                )}
+                {zeroPiiConfirmed ? <ShieldCheck className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
               </div>
               <div>
                 <h4 className="text-sm font-semibold text-slate-900">
                   Zero-PII 익명화 게이트 검증
                 </h4>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  아래는 Gemini API 모드를 사용할 때 실제로 전송되는 익명 벡터 샘플(상위 3건)입니다. 실명·비고 메모·이전 번호는 완전히 제거되어 있습니다.
+                  실명·메모·고정 사유는 100% 제거되고, 오직 아래의 무식별 벡터만 API에 전달됩니다.
                 </p>
               </div>
             </div>
@@ -324,7 +415,7 @@ export function GradeImportPanel({
             )}
           </div>
 
-          <pre className="mt-3 rounded-xl bg-slate-900 p-3 text-[11px] leading-relaxed text-emerald-300 font-mono overflow-x-auto max-h-48">
+          <pre className="mt-3 rounded-xl bg-slate-900 p-3 text-[11px] leading-relaxed text-emerald-300 font-mono overflow-x-auto max-h-44">
             {JSON.stringify(sampleVectorPreview, null, 2)}
           </pre>
 

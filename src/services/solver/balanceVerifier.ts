@@ -7,6 +7,7 @@ import type {
   GradePolicy,
   HardViolation,
   PlanStrategyKey,
+  TwinGroupMode,
 } from '../../types/classBalance';
 
 function mean(values: number[]): number {
@@ -27,11 +28,41 @@ function round(value: number, digits = 2): number {
 }
 
 /**
+ * 쌍둥이 그룹의 현재 유효 정책 반환 (기본값: SEPARATE)
+ */
+export function getEffectiveTwinMode(
+  twinGroupId: string | undefined,
+  policy: GradePolicy
+): TwinGroupMode {
+  if (!twinGroupId) return 'SEPARATE';
+  return policy.hardConstraints.twinGroupOverrides?.[twinGroupId] ?? 'SEPARATE';
+}
+
+/**
+ * 두 학생이 현재 정책상 반드시 분리되어야 하는 쌍인지 판별 (쌍둥이 합반 오버라이드 반영)
+ */
+export function isEffectiveSeparatePair(
+  a: AnonymizedStudent,
+  b: AnonymizedStudent,
+  policy: GradePolicy
+): boolean {
+  if (!policy.hardConstraints.separatePairs) return false;
+  if (!a.separateWith.includes(b.anonId) && !b.separateWith.includes(a.anonId)) {
+    return false;
+  }
+  if (
+    a.twinGroupId &&
+    b.twinGroupId &&
+    a.twinGroupId === b.twinGroupId &&
+    getEffectiveTwinMode(a.twinGroupId, policy) === 'KEEP'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * 학년 전체 정원 및 특수교육대상자 배치 반 정원 감축 반영 유효 정원 계산
- * 예: 210명, 7개 반, 특수교육 3명(감축 2명/인)
- *  - 일반 반 기준 정원: ceil((210 + 3*2) / 7) = 31명
- *  - 특수교육 배치 반(1명): 31 - 2 = 29명
- *  - 총 좌석: 4*31 + 3*29 = 211 >= 210
  */
 export function computeEffectiveCapacities(
   classAssignments: Record<number, string[]>,
@@ -86,6 +117,7 @@ export function checkFeasibility(
   const reasons: string[] = [];
   const suggestions: string[] = [];
   const k = policy.targetClassCount;
+  const studentMap = new Map(students.map((s) => [s.anonId, s]));
 
   if (k < 2) {
     reasons.push('목표 신설 학급 수는 최소 2개 반 이상이어야 합니다.');
@@ -93,6 +125,51 @@ export function checkFeasibility(
   if (students.length < k) {
     reasons.push(`총 학생 수(${students.length}명)가 목표 학급 수(${k}개 반)보다 적습니다.`);
     suggestions.push(`목표 학급 수를 ${Math.max(2, Math.floor(students.length / 2))}개 반 이하로 조정하세요.`);
+  }
+
+  // 고정 반 / 배제 반 충돌 검사
+  const pinnedByClass = new Map<number, AnonymizedStudent[]>();
+  for (const s of students) {
+    if (s.pinnedClass !== undefined) {
+      if (s.pinnedClass < 1 || s.pinnedClass > k) {
+        reasons.push(`${s.anonId}의 고정 반(${s.pinnedClass}반)이 목표 학급 수(1~${k}반) 범위를 벗어납니다.`);
+        suggestions.push(`고정 반 번호를 1~${k} 범위로 수정하세요.`);
+      }
+      if (s.excludedClasses?.includes(s.pinnedClass)) {
+        reasons.push(`${s.anonId} 학생의 고정 반(${s.pinnedClass}반)이 배제 반 목록에도 포함되어 있습니다.`);
+      }
+      const list = pinnedByClass.get(s.pinnedClass) ?? [];
+      list.push(s);
+      pinnedByClass.set(s.pinnedClass, list);
+    }
+
+    if (s.excludedClasses && s.excludedClasses.length > 0) {
+      const blockedValid = new Set(s.excludedClasses.filter((c) => c >= 1 && c <= k));
+      if (blockedValid.size >= k) {
+        reasons.push(`${s.anonId} 학생이 모든 신설 반(1~${k}반)에서 배제되었습니다.`);
+        suggestions.push(`${s.anonId} 학생의 배제 반 중 최소 1개 반을 허용하세요.`);
+      }
+    }
+  }
+
+  // 동일 반에 고정된 분리/동명이인 쌍 충돌 검사
+  for (const [c, list] of pinnedByClass.entries()) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        if (
+          policy.hardConstraints.separateHomonyms &&
+          a.homonymGroupId &&
+          a.homonymGroupId === b.homonymGroupId
+        ) {
+          reasons.push(`동명이인(${a.anonId}, ${b.anonId})이 모두 ${c}반으로 고정되어 분리 제약을 만족할 수 없습니다.`);
+        }
+        if (isEffectiveSeparatePair(a, b, policy)) {
+          reasons.push(`분리 대상(${a.anonId}, ${b.anonId})이 모두 ${c}반으로 고정되어 분리 제약을 만족할 수 없습니다.`);
+        }
+      }
+    }
   }
 
   // 동명이인 그룹 최대 크기 검사
@@ -111,19 +188,35 @@ export function checkFeasibility(
     }
   }
 
-  // 쌍둥이 그룹 최대 크기 검사
+  // 쌍둥이 그룹 최대 크기 검사 (SEPARATE 모드인 그룹만)
   if (policy.hardConstraints.separatePairs) {
     const twinCounts = new Map<string, number>();
     for (const s of students) {
-      if (s.twinGroupId) {
+      if (s.twinGroupId && getEffectiveTwinMode(s.twinGroupId, policy) === 'SEPARATE') {
         twinCounts.set(s.twinGroupId, (twinCounts.get(s.twinGroupId) ?? 0) + 1);
       }
     }
     for (const [tid, count] of twinCounts.entries()) {
       if (count > k) {
         reasons.push(`쌍둥이 그룹(${tid}) 인원(${count}명)이 목표 학급 수(${k}개 반)를 초과합니다.`);
-        suggestions.push(`학급 수를 ${count}개 반 이상으로 조정하세요.`);
+        suggestions.push(`학급 수를 ${count}개 반 이상으로 조정하거나 합반(KEEP)으로 전환하세요.`);
       }
+    }
+  }
+
+  // 쌍둥이 합반(KEEP) 모드인데 멤버들이 서로 다른 반에 고정된 경우
+  const twinMembers = new Map<string, AnonymizedStudent[]>();
+  for (const s of students) {
+    if (s.twinGroupId && getEffectiveTwinMode(s.twinGroupId, policy) === 'KEEP') {
+      const list = twinMembers.get(s.twinGroupId) ?? [];
+      list.push(s);
+      twinMembers.set(s.twinGroupId, list);
+    }
+  }
+  for (const [tid, list] of twinMembers.entries()) {
+    const pins = new Set(list.map((m) => m.pinnedClass).filter((p): p is number => p !== undefined));
+    if (pins.size > 1) {
+      reasons.push(`합반 지정된 쌍둥이 그룹(${tid}) 멤버가 서로 다른 반(${Array.from(pins).join(', ')}반)에 고정되었습니다.`);
     }
   }
 
@@ -136,9 +229,7 @@ export function checkFeasibility(
     reasons.push(
       `지원 대상(supportTier≥2) ${support2Count}명을 반당 최대 ${policy.hardConstraints.maxSupportTier2PerClass}명 제한으로 ${k}개 반에 모두 배치할 수 없습니다.`
     );
-    suggestions.push(
-      `반당 최대 인원을 ${Math.ceil(support2Count / k)}명 이상으로 상향하세요.`
-    );
+    suggestions.push(`반당 최대 인원을 ${Math.ceil(support2Count / k)}명 이상으로 상향하세요.`);
   }
 
   // 집중 생활지도 반당 최대 인원 검사
@@ -150,9 +241,20 @@ export function checkFeasibility(
     reasons.push(
       `집중 생활지도(가중치 3) ${highBehavCount}명을 반당 최대 ${policy.hardConstraints.maxHighBehaviorPerClass}명 제한으로 ${k}개 반에 모두 배치할 수 없습니다.`
     );
-    suggestions.push(
-      `반당 최대 인원을 ${Math.ceil(highBehavCount / k)}명 이상으로 상향하세요.`
-    );
+    suggestions.push(`반당 최대 인원을 ${Math.ceil(highBehavCount / k)}명 이상으로 상향하세요.`);
+  }
+
+  // 고정 반 정원 초과 체크
+  const { baseCapacity } = computeEffectiveCapacities({}, studentMap, policy, students.length);
+  const redPer = policy.hardConstraints.reduceCapForSupport
+    ? policy.hardConstraints.supportReductionPerStudent
+    : 0;
+  for (const [c, list] of pinnedByClass.entries()) {
+    const sup2 = list.filter((s) => s.supportTier >= 2).length;
+    const effCap = Math.max(1, baseCapacity - sup2 * redPer);
+    if (list.length > effCap) {
+      reasons.push(`${c}반에 고정된 학생(${list.length}명)이 유효 정원(${effCap}명)을 초과합니다.`);
+    }
   }
 
   return {
@@ -164,8 +266,6 @@ export function checkFeasibility(
 
 /**
  * 결정론적 100% 반 편성 검증기
- * - Hard 제약 위반을 빠짐없이 검출
- * - 반별 통계 및 학년 전역 분산·균형 지수(0~100) 산출
  */
 export function verifyClassAssignment(
   classAssignments: Record<number, string[]>,
@@ -186,8 +286,13 @@ export function verifyClassAssignment(
   }
 
   const hardViolations: HardViolation[] = [];
-  const seenCount = new Map<string, number[]>();
+  const classViolationCounts = new Map<number, number>();
+  const addViolation = (v: HardViolation) => {
+    hardViolations.push(v);
+    classViolationCounts.set(v.classNo, (classViolationCounts.get(v.classNo) ?? 0) + 1);
+  };
 
+  const seenCount = new Map<string, number[]>();
   for (let c = 1; c <= k; c++) {
     for (const id of normalizedAssignments[c]) {
       const list = seenCount.get(id) ?? [];
@@ -200,7 +305,7 @@ export function verifyClassAssignment(
   for (const s of students) {
     const classes = seenCount.get(s.anonId) ?? [];
     if (classes.length === 0) {
-      hardViolations.push({
+      addViolation({
         id: `UNASSIGNED_${s.anonId}`,
         type: 'UNASSIGNED_STUDENT',
         classNo: 0,
@@ -209,7 +314,7 @@ export function verifyClassAssignment(
         severity: 'HARD',
       });
     } else if (classes.length > 1) {
-      hardViolations.push({
+      addViolation({
         id: `DUP_${s.anonId}`,
         type: 'DUPLICATE_STUDENT',
         classNo: classes[0],
@@ -239,18 +344,36 @@ export function verifyClassAssignment(
     }
   }
 
-  // 3) 반별 제약 검사 & 통계 계산
-  const classViolationCounts = new Map<number, number>();
-  const addViolation = (v: HardViolation) => {
-    hardViolations.push(v);
-    classViolationCounts.set(v.classNo, (classViolationCounts.get(v.classNo) ?? 0) + 1);
-  };
+  // 3) 쌍둥이 합반(KEEP) 위반 검사
+  const twinGroupsMap = new Map<string, AnonymizedStudent[]>();
+  for (const s of students) {
+    if (s.twinGroupId && getEffectiveTwinMode(s.twinGroupId, policy) === 'KEEP') {
+      const list = twinGroupsMap.get(s.twinGroupId) ?? [];
+      list.push(s);
+      twinGroupsMap.set(s.twinGroupId, list);
+    }
+  }
+  for (const [tid, members] of twinGroupsMap.entries()) {
+    const placedClasses = new Set(
+      members.map((m) => (seenCount.get(m.anonId) ?? [])[0]).filter((c) => c !== undefined)
+    );
+    if (placedClasses.size > 1) {
+      const firstClass = Array.from(placedClasses)[0] ?? 0;
+      addViolation({
+        id: `TWIN_KEEP_${tid}`,
+        type: 'TWIN_KEEP_BROKEN',
+        classNo: firstClass,
+        anonIds: members.map((m) => m.anonId),
+        message: `합반 지정된 쌍둥이(${tid}: ${members.map((m) => m.anonId).join(', ')})가 다른 반에 배치되었습니다.`,
+        severity: 'HARD',
+      });
+    }
+  }
 
+  // 4) 반별 제약 검사 & 통계 계산
   const classStats: ClassBalanceStats[] = [];
   let totalIsolatedStudents = 0;
   let totalKeptPairs = 0;
-
-  // 이전 반 목록
   const prevClasses = Array.from(new Set(students.map((s) => s.prevClass))).sort((a, b) => a - b);
 
   for (let c = 1; c <= k; c++) {
@@ -275,6 +398,30 @@ export function verifyClassAssignment(
         message: msg,
         severity: 'HARD',
       });
+    }
+
+    // 고정 반 / 배제 반 검사
+    for (const m of members) {
+      if (m.pinnedClass !== undefined && m.pinnedClass !== c) {
+        addViolation({
+          id: `PIN_${m.anonId}`,
+          type: 'PINNED_CLASS_MISMATCH',
+          classNo: c,
+          anonIds: [m.anonId],
+          message: `${m.anonId} 학생은 ${m.pinnedClass}반 고정 대상이나 현재 ${c}반에 배치되어 있습니다.`,
+          severity: 'HARD',
+        });
+      }
+      if (m.excludedClasses && m.excludedClasses.includes(c)) {
+        addViolation({
+          id: `EXC_${m.anonId}_${c}`,
+          type: 'EXCLUDED_CLASS_ASSIGNED',
+          classNo: c,
+          anonIds: [m.anonId],
+          message: `${m.anonId} 학생은 ${c}반 배제 대상이나 현재 ${c}반에 배치되어 있습니다.`,
+          severity: 'HARD',
+        });
+      }
     }
 
     // 동명이인 동일 반 검사
@@ -307,11 +454,12 @@ export function verifyClassAssignment(
       for (const m of members) {
         for (const otherId of m.separateWith) {
           if (memberSet.has(otherId)) {
+            const otherStudent = studentMap.get(otherId);
+            if (!otherStudent || !isEffectiveSeparatePair(m, otherStudent, policy)) continue;
             const pairKey = m.anonId < otherId ? `${m.anonId}|${otherId}` : `${otherId}|${m.anonId}`;
             if (!reportedPairs.has(pairKey)) {
               reportedPairs.add(pairKey);
-              const otherStudent = studentMap.get(otherId);
-              const isTwin = m.twinGroupId && otherStudent?.twinGroupId === m.twinGroupId;
+              const isTwin = m.twinGroupId && otherStudent.twinGroupId === m.twinGroupId;
               addViolation({
                 id: `SEP_${c}_${pairKey}`,
                 type: 'SEPARATE_PAIR_SAME_CLASS',
@@ -363,9 +511,15 @@ export function verifyClassAssignment(
     const maleCount = members.filter((m) => m.gender === 'M').length;
     const femaleCount = members.length - maleCount;
     const academicScores = members.map((m) => m.academicScore);
+    const academicTierCounts: Record<1 | 2 | 3 | 4 | 5, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    for (const m of members) {
+      academicTierCounts[m.academicTier] += 1;
+    }
+
     const behaviorSum = members.reduce((acc, m) => acc + m.behaviorWeight, 0);
     const supportCount = members.filter((m) => m.supportTier >= 1).length;
     const leaderCount = members.filter((m) => m.leadFlag).length;
+    const transferOutCount = members.filter((m) => m.transferOut).length;
 
     const prevClassCounts: Record<number, number> = {};
     for (const pc of prevClasses) prevClassCounts[pc] = 0;
@@ -374,7 +528,6 @@ export function verifyClassAssignment(
     }
     const prevSpreadValues = prevClasses.map((pc) => prevClassCounts[pc] ?? 0);
 
-    // 고립 학생 수 (이전 반 친구가 본인 포함 minPrevClassmates+1 미만인 경우)
     const minFriends = policy.hardConstraints.minPrevClassmates;
     let isolatedStudentCount = 0;
     if (minFriends > 0) {
@@ -387,7 +540,6 @@ export function verifyClassAssignment(
     }
     totalIsolatedStudents += isolatedStudentCount;
 
-    // 희망짝 유지 성공 쌍 수
     const keptSet = new Set<string>();
     for (const m of members) {
       for (const otherId of m.keepWith) {
@@ -410,11 +562,13 @@ export function verifyClassAssignment(
       genderRatioMalePct: members.length > 0 ? round((maleCount / members.length) * 100, 1) : 0,
       academicMean: round(mean(academicScores), 2),
       academicStd: round(stdDev(academicScores), 2),
+      academicTierCounts,
       behaviorSum,
       highBehaviorCount: highBehaviorMembers.length,
       supportCount,
       supportTier2Count: capInfo.supportTier2Count,
       leaderCount,
+      transferOutCount,
       prevClassCounts,
       prevClassSpreadStd: round(stdDev(prevSpreadValues), 2),
       isolatedStudentCount,
@@ -423,7 +577,7 @@ export function verifyClassAssignment(
     });
   }
 
-  // 4) 전역 편차 지표 & 0~100 균형 지수 산출
+  // 5) 전역 편차 지표 & 0~100 균형 지수 산출
   const maleRatios = classStats.map((s) => s.genderRatioMalePct);
   const academicMeans = classStats.map((s) => s.academicMean);
   const behaviorSums = classStats.map((s) => s.behaviorSum);
@@ -432,6 +586,14 @@ export function verifyClassAssignment(
 
   const academicMeanRange = round(Math.max(...academicMeans) - Math.min(...academicMeans), 2);
   const academicMeanStd = round(stdDev(academicMeans), 2);
+
+  // 학력 5단계 등급별 반 간 최대-최소 폭 합계
+  let academicTierSpread = 0;
+  for (const tier of [1, 2, 3, 4, 5] as const) {
+    const vals = classStats.map((s) => s.academicTierCounts[tier]);
+    academicTierSpread += Math.max(...vals) - Math.min(...vals);
+  }
+
   const behaviorSumRange = Math.max(...behaviorSums) - Math.min(...behaviorSums);
   const behaviorSumStd = round(stdDev(behaviorSums), 2);
   const leaderCountRange = Math.max(...leaderCounts) - Math.min(...leaderCounts);
@@ -445,12 +607,15 @@ export function verifyClassAssignment(
     }
   }
 
-  // 균형 지수 계산 (100점 만점)
   const w = policy.softWeights;
   const wTotal = Math.max(1, w.gender + w.academic + w.behavior + w.leader + w.prevClass + w.friendKeep);
 
   const genderPenalty = Math.min(25, maleRatioStdPct * 1.6) * (w.gender / wTotal) * 2.6;
-  const acadPenalty = Math.min(25, academicMeanStd * 4.8) * (w.academic / wTotal) * 2.6;
+  const acadPenalty = Math.min(25, academicMeanStd * 4.8) * (w.academic / wTotal) * 2.4;
+  const tierPenalty =
+    policy.hardConstraints.balanceAcademicTiers !== false
+      ? Math.min(10, Math.max(0, academicTierSpread - 5) * 0.7) * (w.academic / wTotal) * 2.0
+      : 0;
   const behavPenalty = Math.min(25, behaviorSumStd * 2.2) * (w.behavior / wTotal) * 2.6;
   const leadPenalty = Math.min(20, leaderCountRange * 3.5) * (w.leader / wTotal) * 2.4;
 
@@ -465,7 +630,16 @@ export function verifyClassAssignment(
     Math.min(18, friendMissRatio * 14 + isolatedRatio * 20) * (w.friendKeep / wTotal) * 2.0;
 
   const violationPenalty = hardViolations.length * 18;
-  const rawScore = 100 - (genderPenalty + acadPenalty + behavPenalty + leadPenalty + prevPenalty + friendPenalty + violationPenalty);
+  const rawScore =
+    100 -
+    (genderPenalty +
+      acadPenalty +
+      tierPenalty +
+      behavPenalty +
+      leadPenalty +
+      prevPenalty +
+      friendPenalty +
+      violationPenalty);
   const globalBalanceScore = round(Math.max(0, Math.min(100, rawScore)), 1);
 
   return {
@@ -478,6 +652,7 @@ export function verifyClassAssignment(
       maleRatioStdPct,
       academicMeanRange,
       academicMeanStd,
+      academicTierSpread,
       behaviorSumRange,
       behaviorSumStd,
       leaderCountRange,
@@ -490,15 +665,12 @@ export function verifyClassAssignment(
   };
 }
 
-/**
- * 배정 맵과 메타 정보로 완전한 GradeAssignmentPlan 객체 생성
- */
 export function buildVerifiedPlan(params: {
   planId: string;
   strategyKey: PlanStrategyKey;
   strategyLabel: string;
   strategyDescription: string;
-  source: 'LOCAL' | 'GEMINI';
+  source: 'LOCAL' | 'GEMINI' | 'GEMINI_HYBRID';
   classAssignments: Record<number, string[]>;
   students: AnonymizedStudent[];
   policy: GradePolicy;
@@ -520,13 +692,10 @@ export function buildVerifiedPlan(params: {
   };
 }
 
-/**
- * 특정 학생이 현재 위반에 연루되어 있는지 빠른 조회용 맵 생성
- */
 export function buildViolatingStudentMap(violations: HardViolation[]): Map<string, HardViolation[]> {
   const map = new Map<string, HardViolation[]>();
   for (const v of violations) {
-    if (v.type === 'CAPACITY_EXCEEDED') continue; // 정원 초과는 컬럼 헤더에서 경고 (학생 개개인 테두리 도배 방지)
+    if (v.type === 'CAPACITY_EXCEEDED') continue;
     for (const id of v.anonIds) {
       const list = map.get(id) ?? [];
       list.push(v);

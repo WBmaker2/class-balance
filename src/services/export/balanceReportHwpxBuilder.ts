@@ -1,6 +1,8 @@
 import JSZip from 'jszip';
 import type {
   AnonymizedStudent,
+  AuditLogEntry,
+  ExportOptions,
   GradeAssignmentPlan,
   GradePolicy,
   LocalGradeRoster,
@@ -16,16 +18,20 @@ export interface BuildBalanceReportHwpxOptions {
   roster: LocalGradeRoster;
   policy: GradePolicy;
   includeRealNames?: boolean;
+  exportOptions?: Partial<ExportOptions>;
+  auditLogs?: AuditLogEntry[];
 }
 
-/**
- * 교감·교장 결재용 학년말 반 편성 결과 및 균형 검증 보고서 .hwpx 빌더
- * - OWPML 표준 준수: mimetype 최우선 무압축(STORE) 기록
- */
 export async function buildBalanceReportHwpx(
   options: BuildBalanceReportHwpxOptions
 ): Promise<Uint8Array> {
-  const { plan, students, roster, policy, includeRealNames = true } = options;
+  const { plan, students, roster, policy, auditLogs = [] } = options;
+  const exportOptions: ExportOptions = {
+    numberingMode: options.exportOptions?.numberingMode ?? 'INTEGRATED',
+    transferOutLast: options.exportOptions?.transferOutLast ?? true,
+    includeRealNames: options.exportOptions?.includeRealNames ?? options.includeRealNames ?? true,
+  };
+
   const now = new Date();
   const createdIso = now.toISOString();
   const generatedDateLabel = `${now.getFullYear()}년 ${now.getMonth() + 1}월 ${now.getDate()}일`;
@@ -33,7 +39,6 @@ export async function buildBalanceReportHwpx(
 
   const zip = new JSZip();
 
-  // 필수: mimetype 무압축(STORE) 최우선 기록
   zip.file('mimetype', 'application/hwp+zip', { compression: 'STORE' });
   zip.file('META-INF/container.xml', buildContainerXml());
   zip.file('version.xml', buildVersionXml());
@@ -47,7 +52,8 @@ export async function buildBalanceReportHwpx(
       students,
       roster,
       policy,
-      includeRealNames,
+      exportOptions,
+      auditLogs,
       generatedDateLabel,
     })
   );

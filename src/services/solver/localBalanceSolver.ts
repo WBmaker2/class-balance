@@ -5,9 +5,13 @@ import type {
   PlanStrategyKey,
   SoftWeights,
 } from '../../types/classBalance';
-import { buildVerifiedPlan, checkFeasibility, computeEffectiveCapacities } from './balanceVerifier';
+import {
+  buildVerifiedPlan,
+  checkFeasibility,
+  getEffectiveTwinMode,
+  isEffectiveSeparatePair,
+} from './balanceVerifier';
 
-/** 결정론적 시드 PRNG (Mulberry32) */
 function createSeededRng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -23,35 +27,40 @@ interface SolverState {
   k: number;
   students: AnonymizedStudent[];
   studentIdxById: Map<string, number>;
-  assign: Int16Array; // studentIdx -> classNo (1..k)
+  assign: Int16Array;
+  pinnedMask: Uint8Array;
+  movableIndices: number[];
   classCount: Int16Array;
   classMale: Int16Array;
   classAcadSum: Float64Array;
+  classTierCounts: Int16Array; // flat [c * 5 + (tier - 1)]
   classBehavSum: Int16Array;
   classHighBehav: Int16Array;
   classSupport2: Int16Array;
   classLead: Int16Array;
-  classPrevCounts: Int16Array; // flat [c * prevCount + p]
+  classPrevCounts: Int16Array;
   prevClasses: number[];
   prevIdxByVal: Map<number, number>;
   baseCap: number;
   reductionPer: number;
   separatePairs: Array<[number, number]>;
+  twinKeepPairs: Array<[number, number]>;
   keepPairs: Array<[number, number]>;
   homonymGroups: number[][];
   globalMaleRatio: number;
   globalAcadMean: number;
+  globalTierPerClass: Float64Array;
   globalBehavPerClass: number;
   globalLeadPerClass: number;
   policy: GradePolicy;
   weights: SoftWeights;
 }
 
-function createInitialState(
+function buildStateFromAssignment(
   students: AnonymizedStudent[],
   policy: GradePolicy,
   weights: SoftWeights,
-  rng: () => number
+  initialAssign?: Int16Array
 ): SolverState {
   const k = policy.targetClassCount;
   const n = students.length;
@@ -63,26 +72,39 @@ function createInitialState(
   prevClasses.forEach((p, i) => prevIdxByVal.set(p, i));
   const numPrev = Math.max(1, prevClasses.length);
 
-  // 중복 없는 분리/희망 페어
   const sepSet = new Set<string>();
   const separatePairs: Array<[number, number]> = [];
+  const twinKeepSet = new Set<string>();
+  const twinKeepPairs: Array<[number, number]> = [];
   const keepSet = new Set<string>();
   const keepPairs: Array<[number, number]> = [];
   const hMap = new Map<string, number[]>();
+  const twinMap = new Map<string, number[]>();
 
   let totalMale = 0;
   let totalAcad = 0;
   let totalBehav = 0;
   let totalLead = 0;
   let totalSupport2 = 0;
+  const totalTier = new Float64Array(5);
+
+  const pinnedMask = new Uint8Array(n);
+  const movableIndices: number[] = [];
 
   for (let i = 0; i < n; i++) {
     const s = students[i];
     if (s.gender === 'M') totalMale += 1;
     totalAcad += s.academicScore;
+    totalTier[s.academicTier - 1] += 1;
     totalBehav += s.behaviorWeight;
     if (s.leadFlag) totalLead += 1;
     if (s.supportTier >= 2) totalSupport2 += 1;
+
+    if (s.pinnedClass !== undefined && s.pinnedClass >= 1 && s.pinnedClass <= k) {
+      pinnedMask[i] = 1;
+    } else {
+      movableIndices.push(i);
+    }
 
     if (s.homonymGroupId) {
       const list = hMap.get(s.homonymGroupId) ?? [];
@@ -90,9 +112,15 @@ function createInitialState(
       hMap.set(s.homonymGroupId, list);
     }
 
+    if (s.twinGroupId && getEffectiveTwinMode(s.twinGroupId, policy) === 'KEEP') {
+      const list = twinMap.get(s.twinGroupId) ?? [];
+      list.push(i);
+      twinMap.set(s.twinGroupId, list);
+    }
+
     for (const otherId of s.separateWith) {
       const j = studentIdxById.get(otherId);
-      if (j !== undefined && i !== j) {
+      if (j !== undefined && i !== j && isEffectiveSeparatePair(s, students[j], policy)) {
         const key = i < j ? `${i}|${j}` : `${j}|${i}`;
         if (!sepSet.has(key)) {
           sepSet.add(key);
@@ -113,6 +141,23 @@ function createInitialState(
     }
   }
 
+  for (const list of twinMap.values()) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = Math.min(list[i], list[j]);
+        const b = Math.max(list[i], list[j]);
+        const key = `${a}|${b}`;
+        if (!twinKeepSet.has(key)) {
+          twinKeepSet.add(key);
+          twinKeepPairs.push([a, b]);
+        }
+      }
+    }
+  }
+
+  const globalTierPerClass = new Float64Array(5);
+  for (let t = 0; t < 5; t++) globalTierPerClass[t] = totalTier[t] / k;
+
   const reductionPer = policy.hardConstraints.reduceCapForSupport
     ? policy.hardConstraints.supportReductionPerStudent
     : 0;
@@ -122,10 +167,13 @@ function createInitialState(
     k,
     students,
     studentIdxById,
-    assign: new Int16Array(n),
+    assign: initialAssign ? Int16Array.from(initialAssign) : new Int16Array(n),
+    pinnedMask,
+    movableIndices,
     classCount: new Int16Array(k + 1),
     classMale: new Int16Array(k + 1),
     classAcadSum: new Float64Array(k + 1),
+    classTierCounts: new Int16Array((k + 1) * 5),
     classBehavSum: new Int16Array(k + 1),
     classHighBehav: new Int16Array(k + 1),
     classSupport2: new Int16Array(k + 1),
@@ -136,32 +184,77 @@ function createInitialState(
     baseCap,
     reductionPer,
     separatePairs,
+    twinKeepPairs,
     keepPairs,
     homonymGroups: Array.from(hMap.values()).filter((g) => g.length >= 2),
     globalMaleRatio: n > 0 ? totalMale / n : 0.5,
     globalAcadMean: n > 0 ? totalAcad / n : 75,
+    globalTierPerClass,
     globalBehavPerClass: totalBehav / k,
     globalLeadPerClass: totalLead / k,
     policy,
     weights,
   };
 
-  // 계층적 초기 배정:
-  // 1) supportTier >= 2 학생을 각 반에 분산 배치
-  // 2) 동명이인 / 쌍둥이 / 분리 제약 많은 학생 우선 배치
-  // 3) 나머지는 성별 + 학력 기준 지그재그(snake-draft)
+  if (initialAssign) {
+    for (let i = 0; i < n; i++) {
+      let c = state.assign[i];
+      if (state.pinnedMask[i]) c = students[i].pinnedClass!;
+      if (c < 1 || c > k) c = (i % k) + 1;
+      addToClass(state, i, c);
+    }
+  }
+
+  return state;
+}
+
+function addToClass(state: SolverState, idx: number, c: number) {
+  const s = state.students[idx];
+  const pIdx = state.prevIdxByVal.get(s.prevClass) ?? 0;
+  const numPrev = Math.max(1, state.prevClasses.length);
+  state.assign[idx] = c;
+  state.classCount[c] += 1;
+  if (s.gender === 'M') state.classMale[c] += 1;
+  state.classAcadSum[c] += s.academicScore;
+  state.classTierCounts[c * 5 + (s.academicTier - 1)] += 1;
+  state.classBehavSum[c] += s.behaviorWeight;
+  if (s.behaviorWeight >= 3) state.classHighBehav[c] += 1;
+  if (s.supportTier >= 2) state.classSupport2[c] += 1;
+  if (s.leadFlag) state.classLead[c] += 1;
+  state.classPrevCounts[c * numPrev + pIdx] += 1;
+}
+
+function createInitialState(
+  students: AnonymizedStudent[],
+  policy: GradePolicy,
+  weights: SoftWeights,
+  rng: () => number
+): SolverState {
+  const state = buildStateFromAssignment(students, policy, weights);
+  const { k, studentIdxById } = state;
+  const n = students.length;
+
+  const pinnedIndices: number[] = [];
   const support2Indices: number[] = [];
   const constrainedIndices: number[] = [];
   const regularIndices: number[] = [];
 
   for (let i = 0; i < n; i++) {
     const s = students[i];
-    if (s.supportTier >= 2) support2Indices.push(i);
-    else if (s.homonymGroupId || s.twinGroupId || s.separateWith.length > 0) constrainedIndices.push(i);
-    else regularIndices.push(i);
+    if (state.pinnedMask[i]) pinnedIndices.push(i);
+    else if (s.supportTier >= 2) support2Indices.push(i);
+    else if (
+      s.homonymGroupId ||
+      s.twinGroupId ||
+      s.separateWith.length > 0 ||
+      (s.excludedClasses && s.excludedClasses.length > 0)
+    ) {
+      constrainedIndices.push(i);
+    } else {
+      regularIndices.push(i);
+    }
   }
 
-  // 소폭 셔플로 재시작 다양성 확보
   const shuffle = (arr: number[]) => {
     for (let i = arr.length - 1; i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
@@ -173,10 +266,12 @@ function createInitialState(
   constrainedIndices.sort(
     (a, b) =>
       students[b].separateWith.length +
+      (students[b].excludedClasses?.length ?? 0) * 2 +
       (students[b].homonymGroupId ? 2 : 0) -
-      (students[a].separateWith.length + (students[a].homonymGroupId ? 2 : 0))
+      (students[a].separateWith.length +
+        (students[a].excludedClasses?.length ?? 0) * 2 +
+        (students[a].homonymGroupId ? 2 : 0))
   );
-  // 같은 학력대 내 셔플 후 성별·학력 순 정렬
   shuffle(regularIndices);
   regularIndices.sort((a, b) => {
     if (students[a].gender !== students[b].gender) {
@@ -185,30 +280,27 @@ function createInitialState(
     return students[b].academicScore - students[a].academicScore;
   });
 
-  const addToClass = (idx: number, c: number) => {
-    const s = students[idx];
-    const pIdx = prevIdxByVal.get(s.prevClass) ?? 0;
-    state.assign[idx] = c;
-    state.classCount[c] += 1;
-    if (s.gender === 'M') state.classMale[c] += 1;
-    state.classAcadSum[c] += s.academicScore;
-    state.classBehavSum[c] += s.behaviorWeight;
-    if (s.behaviorWeight >= 3) state.classHighBehav[c] += 1;
-    if (s.supportTier >= 2) state.classSupport2[c] += 1;
-    if (s.leadFlag) state.classLead[c] += 1;
-    state.classPrevCounts[c * numPrev + pIdx] += 1;
-  };
-
   const countPlaceConflict = (idx: number, c: number): number => {
     const s = students[idx];
     let pen = 0;
-    const effCap = state.baseCap - state.classSupport2[c] * state.reductionPer - (s.supportTier >= 2 ? state.reductionPer : 0);
+    if (s.excludedClasses?.includes(c)) pen += 2000;
+
+    const effCap =
+      state.baseCap -
+      state.classSupport2[c] * state.reductionPer -
+      (s.supportTier >= 2 ? state.reductionPer : 0);
     if (state.classCount[c] + 1 > effCap) pen += 1000;
 
     if (policy.hardConstraints.separatePairs) {
       for (const otherId of s.separateWith) {
         const j = studentIdxById.get(otherId);
-        if (j !== undefined && state.assign[j] === c) pen += 500;
+        if (
+          j !== undefined &&
+          state.assign[j] === c &&
+          isEffectiveSeparatePair(s, students[j], policy)
+        ) {
+          pen += 500;
+        }
       }
     }
     if (policy.hardConstraints.separateHomonyms && s.homonymGroupId) {
@@ -217,6 +309,15 @@ function createInitialState(
           for (const j of group) {
             if (j !== idx && state.assign[j] === c) pen += 500;
           }
+        }
+      }
+    }
+    // 합반 쌍둥이 멤버가 이미 배치돼 있으면 같은 반 선호
+    if (s.twinGroupId && getEffectiveTwinMode(s.twinGroupId, policy) === 'KEEP') {
+      for (const [a, b] of state.twinKeepPairs) {
+        const other = a === idx ? b : b === idx ? a : -1;
+        if (other !== -1 && state.assign[other] > 0 && state.assign[other] !== c) {
+          pen += 600;
         }
       }
     }
@@ -257,19 +358,14 @@ function createInitialState(
     return bestC;
   };
 
-  // 특수교육대상자 먼저 고르게 배치
-  for (const idx of support2Indices) {
-    addToClass(idx, pickBestClassGreedy(idx, true));
-  }
-  // 제약 학생 배치
-  for (const idx of constrainedIndices) {
-    addToClass(idx, pickBestClassGreedy(idx, false));
-  }
-  // 나머지 학생 지그재그 배치 (빈 정원 고려)
-  for (let i = 0; i < regularIndices.length; i++) {
-    const idx = regularIndices[i];
-    addToClass(idx, pickBestClassGreedy(idx, false));
-  }
+  // 0) 고정 반 학생 우선 배치
+  for (const idx of pinnedIndices) addToClass(state, idx, students[idx].pinnedClass!);
+  // 1) 특수교육대상자 분산 배치
+  for (const idx of support2Indices) addToClass(state, idx, pickBestClassGreedy(idx, true));
+  // 2) 제약 학생 배치
+  for (const idx of constrainedIndices) addToClass(state, idx, pickBestClassGreedy(idx, false));
+  // 3) 나머지 학생 지그재그 배치
+  for (const idx of regularIndices) addToClass(state, idx, pickBestClassGreedy(idx, false));
 
   return state;
 }
@@ -278,14 +374,11 @@ function computeEnergy(state: SolverState): number {
   const { k, policy, weights } = state;
   const numPrev = Math.max(1, state.prevClasses.length);
 
-  // 1) Hard violations (절대 가중치 1,000,000)
   let hardViolations = 0;
 
   for (let c = 1; c <= k; c++) {
     const effCap = Math.max(1, state.baseCap - state.classSupport2[c] * state.reductionPer);
-    if (state.classCount[c] > effCap) {
-      hardViolations += (state.classCount[c] - effCap) * 3;
-    }
+    if (state.classCount[c] > effCap) hardViolations += (state.classCount[c] - effCap) * 3;
     if (
       policy.hardConstraints.maxSupportTier2PerClass !== null &&
       state.classSupport2[c] > policy.hardConstraints.maxSupportTier2PerClass
@@ -300,11 +393,27 @@ function computeEnergy(state: SolverState): number {
     }
   }
 
+  for (let i = 0; i < state.students.length; i++) {
+    const s = state.students[i];
+    const c = state.assign[i];
+    if (s.pinnedClass !== undefined && s.pinnedClass >= 1 && s.pinnedClass <= k && c !== s.pinnedClass) {
+      hardViolations += 5;
+    }
+    if (s.excludedClasses && s.excludedClasses.includes(c)) {
+      hardViolations += 4;
+    }
+  }
+
   if (policy.hardConstraints.separatePairs) {
     for (let i = 0; i < state.separatePairs.length; i++) {
       const [a, b] = state.separatePairs[i];
       if (state.assign[a] === state.assign[b]) hardViolations += 2;
     }
+  }
+
+  for (let i = 0; i < state.twinKeepPairs.length; i++) {
+    const [a, b] = state.twinKeepPairs[i];
+    if (state.assign[a] !== state.assign[b]) hardViolations += 3;
   }
 
   if (policy.hardConstraints.separateHomonyms) {
@@ -317,9 +426,10 @@ function computeEnergy(state: SolverState): number {
     }
   }
 
-  // 2) Soft objectives
+  // Soft objectives
   let genderLoss = 0;
   let acadLoss = 0;
+  let tierLoss = 0;
   let behavLoss = 0;
   let leadLoss = 0;
   let prevVarLoss = 0;
@@ -329,6 +439,7 @@ function computeEnergy(state: SolverState): number {
   const avgSlack = (k * state.baseCap - state.students.length) / k;
   const minFriends = policy.hardConstraints.minPrevClassmates;
   const targetPrevPerClass = state.students.length / (k * numPrev);
+  const balanceTiers = policy.hardConstraints.balanceAcademicTiers !== false;
 
   for (let c = 1; c <= k; c++) {
     const cnt = Math.max(1, state.classCount[c]);
@@ -337,12 +448,20 @@ function computeEnergy(state: SolverState): number {
     capImbalanceLoss += (slack - avgSlack) * (slack - avgSlack);
 
     const maleRatio = state.classMale[c] / cnt;
-    const gDiff = (maleRatio - state.globalMaleRatio) * 100; // % 단위
+    const gDiff = (maleRatio - state.globalMaleRatio) * 100;
     genderLoss += gDiff * gDiff;
 
     const acadMean = state.classAcadSum[c] / cnt;
     const aDiff = acadMean - state.globalAcadMean;
     acadLoss += aDiff * aDiff;
+
+    if (balanceTiers) {
+      const tOff = c * 5;
+      for (let t = 0; t < 5; t++) {
+        const diff = state.classTierCounts[tOff + t] - state.globalTierPerClass[t];
+        tierLoss += diff * diff;
+      }
+    }
 
     const bDiff = state.classBehavSum[c] - state.globalBehavPerClass;
     behavLoss += bDiff * bDiff;
@@ -361,7 +480,6 @@ function computeEnergy(state: SolverState): number {
     }
   }
 
-  // 희망짝 미유지 페널티
   let missedKeep = 0;
   for (let i = 0; i < state.keepPairs.length; i++) {
     const [a, b] = state.keepPairs[i];
@@ -375,7 +493,7 @@ function computeEnergy(state: SolverState): number {
 
   const softLoss =
     (weights.gender / wSum) * genderLoss * 4.5 +
-    (weights.academic / wSum) * acadLoss * 35.0 +
+    (weights.academic / wSum) * (acadLoss * 32.0 + tierLoss * 8.5) +
     (weights.behavior / wSum) * behavLoss * 9.0 +
     (weights.leader / wSum) * leadLoss * 18.0 +
     (weights.prevClass / wSum) * prevVarLoss * 2.5 +
@@ -389,6 +507,7 @@ function applyStudentMove(state: SolverState, idx: number, fromC: number, toC: n
   const s = state.students[idx];
   const pIdx = state.prevIdxByVal.get(s.prevClass) ?? 0;
   const numPrev = Math.max(1, state.prevClasses.length);
+  const tIdx = s.academicTier - 1;
 
   state.assign[idx] = toC;
 
@@ -401,6 +520,9 @@ function applyStudentMove(state: SolverState, idx: number, fromC: number, toC: n
   }
   state.classAcadSum[fromC] -= s.academicScore;
   state.classAcadSum[toC] += s.academicScore;
+
+  state.classTierCounts[fromC * 5 + tIdx] -= 1;
+  state.classTierCounts[toC * 5 + tIdx] += 1;
 
   state.classBehavSum[fromC] -= s.behaviorWeight;
   state.classBehavSum[toC] += s.behaviorWeight;
@@ -421,30 +543,33 @@ function applyStudentMove(state: SolverState, idx: number, fromC: number, toC: n
   state.classPrevCounts[toC * numPrev + pIdx] += 1;
 }
 
-function runSimulatedAnnealing(
-  students: AnonymizedStudent[],
-  policy: GradePolicy,
-  weights: SoftWeights,
-  seed: number,
-  iterations: number
+function annealState(
+  state: SolverState,
+  rng: () => number,
+  iterations: number,
+  startTemp = 800
 ): Record<number, string[]> {
-  const rng = createSeededRng(seed);
-  const state = createInitialState(students, policy, weights, rng);
-  const n = students.length;
-  const k = policy.targetClassCount;
+  const { k, movableIndices, students } = state;
+  const mLen = movableIndices.length;
+  if (mLen === 0) {
+    const out: Record<number, string[]> = {};
+    for (let c = 1; c <= k; c++) out[c] = [];
+    for (let i = 0; i < students.length; i++) out[state.assign[i]].push(students[i].anonId);
+    return out;
+  }
 
   let currentEnergy = computeEnergy(state);
   let bestEnergy = currentEnergy;
   let bestAssign = Int16Array.from(state.assign);
 
-  let temp = 800;
+  let temp = startTemp;
   const coolingRate = Math.pow(0.05 / temp, 1 / Math.max(1, iterations));
 
   for (let step = 0; step < iterations; step++) {
     const doRelocate = rng() < 0.25;
 
     if (doRelocate) {
-      const idx = Math.floor(rng() * n);
+      const idx = movableIndices[Math.floor(rng() * mLen)];
       const fromC = state.assign[idx];
       const toC = Math.floor(rng() * k) + 1;
       if (fromC === toC) continue;
@@ -463,8 +588,8 @@ function runSimulatedAnnealing(
         applyStudentMove(state, idx, toC, fromC);
       }
     } else {
-      const idxA = Math.floor(rng() * n);
-      const idxB = Math.floor(rng() * n);
+      const idxA = movableIndices[Math.floor(rng() * mLen)];
+      const idxB = movableIndices[Math.floor(rng() * mLen)];
       if (idxA === idxB) continue;
       const cA = state.assign[idxA];
       const cB = state.assign[idxB];
@@ -490,10 +615,9 @@ function runSimulatedAnnealing(
     temp *= coolingRate;
   }
 
-  // 최종 결과 맵 구성 (정원 여유 확인용 정렬 전)
   const assignments: Record<number, string[]> = {};
   for (let c = 1; c <= k; c++) assignments[c] = [];
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < students.length; i++) {
     assignments[bestAssign[i]].push(students[i].anonId);
   }
   return assignments;
@@ -511,7 +635,7 @@ const STRATEGY_PRESETS: StrategyPresetConfig[] = [
   {
     key: 'balanced',
     label: '안 A · 균형 최우선',
-    description: '성비·학력 평균·생활지도 합계·리더 수의 반 간 분산을 고르게 최소화합니다.',
+    description: '성비·학력 평균/등급·생활지도 합계·리더 수의 반 간 분산을 고르게 최소화합니다.',
     transformWeights: (base) => ({ ...base }),
     seedOffset: 101,
   },
@@ -545,13 +669,56 @@ const STRATEGY_PRESETS: StrategyPresetConfig[] = [
   },
 ];
 
+export interface SolverProgressEvent {
+  progressPct: number;
+  stageLabel: string;
+  bestViolations: number;
+}
+
+/**
+ * 기존 배정안(Gemini 결과 또는 수동 수정 후 위반 발생 상태)을
+ * 최소한의 변경으로 Hard 위반 0건 + 균형 상태로 수선 (Hybrid Auto-Repair)
+ */
+export function repairAssignmentLocally(
+  existingAssignments: Record<number, string[]>,
+  students: AnonymizedStudent[],
+  policy: GradePolicy,
+  iterations = 6000
+): Record<number, string[]> {
+  const k = policy.targetClassCount;
+  const studentIdxById = new Map<string, number>();
+  students.forEach((s, i) => studentIdxById.set(s.anonId, i));
+
+  const initialAssign = new Int16Array(students.length);
+  for (let c = 1; c <= k; c++) {
+    for (const id of existingAssignments[c] ?? []) {
+      const idx = studentIdxById.get(id);
+      if (idx !== undefined && initialAssign[idx] === 0) initialAssign[idx] = c;
+    }
+  }
+  for (let i = 0; i < students.length; i++) {
+    if (initialAssign[i] === 0) {
+      initialAssign[i] = students[i].pinnedClass ?? (i % k) + 1;
+    }
+  }
+
+  const rng = createSeededRng(998877);
+  const state = buildStateFromAssignment(students, policy, policy.softWeights, initialAssign);
+  return annealState(state, rng, iterations, 500);
+}
+
 /**
  * 오프라인 시뮬레이티드 어닐링 기반 3종 후보안(A/B/C) 생성
  */
 export function solveClassBalanceLocally(
   students: AnonymizedStudent[],
   policy: GradePolicy,
-  options?: { iterations?: number; restarts?: number }
+  options?: {
+    iterations?: number;
+    restarts?: number;
+    onProgress?: (ev: SolverProgressEvent) => void;
+    shouldCancel?: () => boolean;
+  }
 ): { feasible: boolean; conflictReasons: string[]; suggestions: string[]; plans: GradeAssignmentPlan[] } {
   const feasibility = checkFeasibility(students, policy);
   if (!feasibility.feasible) {
@@ -563,19 +730,26 @@ export function solveClassBalanceLocally(
     };
   }
 
-  const iterations = options?.iterations ?? Math.max(6000, Math.min(18000, students.length * 70));
+  const iterations = options?.iterations ?? Math.max(6000, Math.min(20000, students.length * 70));
   const restarts = options?.restarts ?? 2;
-  const studentMap = new Map(students.map((s) => [s.anonId, s]));
+  const totalSteps = STRATEGY_PRESETS.length * restarts;
+  let completedSteps = 0;
+  let minViolations = Infinity;
 
-  const plans: GradeAssignmentPlan[] = STRATEGY_PRESETS.map((preset) => {
+  const plans: GradeAssignmentPlan[] = [];
+
+  for (const preset of STRATEGY_PRESETS) {
+    if (options?.shouldCancel?.()) break;
     const weights = preset.transformWeights(policy.softWeights);
     let bestPlan: GradeAssignmentPlan | null = null;
 
     for (let r = 0; r < restarts; r++) {
+      if (options?.shouldCancel?.()) break;
       const seed = 20260201 + preset.seedOffset * 97 + r * 1319;
-      const assignment = runSimulatedAnnealing(students, policy, weights, seed, iterations);
+      const rng = createSeededRng(seed);
+      const state = createInitialState(students, policy, weights, rng);
+      const assignment = annealState(state, rng, iterations);
 
-      // 안전장치: 만약 특수교육 반 정원 감축 등으로 극히 드물게 정원 초과가 남았는지 확인
       const plan = buildVerifiedPlan({
         planId: `local-${preset.key}`,
         strategyKey: preset.key,
@@ -597,15 +771,22 @@ export function solveClassBalanceLocally(
         bestPlan = plan;
       }
 
-      if (bestPlan.hardViolations.length === 0 && bestPlan.metrics.globalBalanceScore >= 96) {
+      minViolations = Math.min(minViolations, bestPlan.hardViolations.length);
+      completedSteps += 1;
+      options?.onProgress?.({
+        progressPct: Math.min(100, Math.round((completedSteps / totalSteps) * 100)),
+        stageLabel: `${preset.label} 탐색 중 (${r + 1}/${restarts})`,
+        bestViolations: minViolations,
+      });
+
+      if (bestPlan.hardViolations.length === 0 && bestPlan.metrics.globalBalanceScore >= 97) {
+        completedSteps += restarts - r - 1;
         break;
       }
     }
 
-    // 최종 확인: 정원 정보만 정확히 재계산된 상태 유지
-    computeEffectiveCapacities(bestPlan!.classAssignments, studentMap, policy, students.length);
-    return bestPlan!;
-  });
+    if (bestPlan) plans.push(bestPlan);
+  }
 
   return {
     feasible: true,

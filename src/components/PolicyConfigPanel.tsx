@@ -1,4 +1,5 @@
-import { Loader2, Play, Scale, ShieldAlert, Sparkles } from 'lucide-react';
+import { Loader2, Play, Scale, ShieldAlert, Sparkles, Square } from 'lucide-react';
+import type { SolverProgressEvent } from '../services/solver/localBalanceSolver';
 import type {
   GradePolicy,
   HardConstraints,
@@ -12,6 +13,7 @@ interface PolicyConfigPanelProps {
   hasApiKey: boolean;
   isParsingPolicy: boolean;
   isSolving: boolean;
+  solverProgress: SolverProgressEvent | null;
   statusMessage: string;
   conflictReasons: string[];
   conflictSuggestions: string[];
@@ -24,12 +26,13 @@ interface PolicyConfigPanelProps {
   onUpdateSoft: (patch: Partial<SoftWeights>) => void;
   onParsePolicy: () => Promise<void>;
   onRunOptimization: () => Promise<void>;
+  onCancelOptimization: () => void;
   onOpenApiKeyModal: () => void;
 }
 
 const WEIGHT_LABELS: Array<{ key: keyof SoftWeights; label: string; hint: string }> = [
   { key: 'gender', label: '성비 균형', hint: '반별 남녀 비율 편차 최소화' },
-  { key: 'academic', label: '학력 평균 균형', hint: '반별 학력 평균/표준편차 균등화' },
+  { key: 'academic', label: '학력 평균·등급 균형', hint: '평균 및 1~5등급 분포 균등화' },
   { key: 'behavior', label: '생활지도 분산', hint: '생활지도 가중치 합계 균등 배정' },
   { key: 'leader', label: '리더 수 균형', hint: '반장·임원 후보 반별 균등 배치' },
   { key: 'prevClass', label: '이전 반 분산', hint: '특정 이전 반 쏠림 방지' },
@@ -42,6 +45,7 @@ export function PolicyConfigPanel({
   hasApiKey,
   isParsingPolicy,
   isSolving,
+  solverProgress,
   statusMessage,
   conflictReasons,
   conflictSuggestions,
@@ -50,6 +54,7 @@ export function PolicyConfigPanel({
   onUpdateSoft,
   onParsePolicy,
   onRunOptimization,
+  onCancelOptimization,
   onOpenApiKeyModal,
 }: PolicyConfigPanelProps) {
   return (
@@ -66,9 +71,7 @@ export function PolicyConfigPanel({
               <input
                 type="number"
                 value={policy.academicYear}
-                onChange={(e) =>
-                  onUpdateMeta({ academicYear: Number(e.target.value) || 2027 })
-                }
+                onChange={(e) => onUpdateMeta({ academicYear: Number(e.target.value) || 2027 })}
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
               />
             </label>
@@ -123,7 +126,6 @@ export function PolicyConfigPanel({
               value={policy.naturalPolicyText}
               onChange={(e) => onUpdateMeta({ naturalPolicyText: e.target.value })}
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm leading-relaxed text-slate-800 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-              placeholder="예: 특수교육대상자 배치 반은 2명 감축, 동명이인·쌍둥이 분리, 이전반 친구 최소 2명 유지"
             />
             <div className="mt-2.5 flex items-center justify-between gap-2">
               <button
@@ -198,7 +200,7 @@ export function PolicyConfigPanel({
               />
               <div>
                 <div className="font-semibold text-slate-800">쌍둥이·갈등 쌍 분리</div>
-                <div className="text-[11px] text-slate-500">지정 페어 다른 반 배치</div>
+                <div className="text-[11px] text-slate-500">그룹별 합반 오버라이드 지원</div>
               </div>
             </label>
 
@@ -212,6 +214,19 @@ export function PolicyConfigPanel({
               <div>
                 <div className="font-semibold text-slate-800">특수교육 반 정원 감축</div>
                 <div className="text-[11px] text-slate-500">지원 2단계 배치 반 적용</div>
+              </div>
+            </label>
+
+            <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 px-3 py-2.5 text-xs cursor-pointer hover:bg-slate-50">
+              <input
+                type="checkbox"
+                checked={policy.hardConstraints.balanceAcademicTiers !== false}
+                onChange={(e) => onUpdateHard({ balanceAcademicTiers: e.target.checked })}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+              />
+              <div>
+                <div className="font-semibold text-slate-800">학력 5단계 분포 균등화</div>
+                <div className="text-[11px] text-slate-500">평균 착시 방지 (상·중·하)</div>
               </div>
             </label>
 
@@ -229,23 +244,6 @@ export function PolicyConfigPanel({
                   })
                 }
                 className="w-16 rounded-lg border border-slate-300 px-2 py-1 text-center font-semibold tabular-nums disabled:opacity-40"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs">
-              <span className="font-medium text-slate-700">반당 특수교육 최대</span>
-              <input
-                type="number"
-                min={1}
-                max={10}
-                placeholder="자동"
-                value={policy.hardConstraints.maxSupportTier2PerClass ?? ''}
-                onChange={(e) =>
-                  onUpdateHard({
-                    maxSupportTier2PerClass: e.target.value ? Math.max(1, Number(e.target.value)) : null,
-                  })
-                }
-                className="w-16 rounded-lg border border-slate-300 px-2 py-1 text-center font-semibold tabular-nums"
               />
             </div>
 
@@ -313,25 +311,54 @@ export function PolicyConfigPanel({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => void onRunOptimization()}
-            disabled={isSolving}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 transition disabled:opacity-60"
-          >
-            {isSolving ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {statusMessage || '최적화 실행 중...'}
-              </>
-            ) : (
-              <>
-                <Scale className="h-4 w-4" />
-                균형 반 편성 실행 (후보안 A/B/C 생성)
-                <Play className="h-3.5 w-3.5 fill-current" />
-              </>
+          {isSolving && solverProgress && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-900">
+                <span>{solverProgress.stageLabel}</span>
+                <span className="tabular-nums">
+                  {solverProgress.progressPct}% (최소 위반 {solverProgress.bestViolations}건)
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-indigo-200/70 overflow-hidden">
+                <div
+                  style={{ width: `${solverProgress.progressPct}%` }}
+                  className="h-full bg-indigo-600 transition-all duration-200"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void onRunOptimization()}
+              disabled={isSolving}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 transition disabled:opacity-60"
+            >
+              {isSolving ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {statusMessage || '최적화 실행 중...'}
+                </>
+              ) : (
+                <>
+                  <Scale className="h-4 w-4" />
+                  균형 반 편성 실행 (후보안 A/B/C 생성)
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                </>
+              )}
+            </button>
+            {isSolving && solverMode === 'OFFLINE' && (
+              <button
+                type="button"
+                onClick={onCancelOptimization}
+                className="inline-flex items-center gap-1 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                중단
+              </button>
             )}
-          </button>
+          </div>
         </div>
       </div>
     </div>

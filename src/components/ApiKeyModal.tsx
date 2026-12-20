@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, Loader2, ShieldCheck, X, XCircle } from 'lucide-react';
 import { GEMINI_MODEL, testGeminiApiConnection } from '../services/gemini/geminiClient';
+import type { ApiKeyStorageScope } from '../types/classBalance';
 
 interface ApiKeyModalProps {
   open: boolean;
   onClose: () => void;
   apiKey: string;
-  onSaveApiKey: (key: string) => void;
+  apiKeyScope: ApiKeyStorageScope;
+  onSaveApiKey: (key: string, scope: ApiKeyStorageScope) => void;
   deepOptimization: boolean;
   onToggleDeepOptimization: (val: boolean) => void;
 }
@@ -15,12 +17,14 @@ export function ApiKeyModal({
   open,
   onClose,
   apiKey,
+  apiKeyScope,
   onSaveApiKey,
   deepOptimization,
   onToggleDeepOptimization,
 }: ApiKeyModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState(apiKey);
+  const [scope, setScope] = useState<ApiKeyStorageScope>(apiKeyScope);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -30,12 +34,13 @@ export function ApiKeyModal({
     if (!dialog) return;
     if (open) {
       setDraft(apiKey);
+      setScope(apiKeyScope);
       setTestResult(null);
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, apiKey]);
+  }, [open, apiKey, apiKeyScope]);
 
   const handleTest = async () => {
     setTesting(true);
@@ -46,7 +51,7 @@ export function ApiKeyModal({
   };
 
   const handleSave = () => {
-    onSaveApiKey(draft);
+    onSaveApiKey(draft, scope);
     onClose();
   };
 
@@ -70,7 +75,7 @@ export function ApiKeyModal({
                 Gemini API 키 설정 (BYOK)
               </h2>
               <p className="text-xs text-slate-500">
-                모델: <code className="font-mono text-indigo-700">{GEMINI_MODEL}</code> · 브라우저 localStorage 전용 저장
+                모델: <code className="font-mono text-indigo-700">{GEMINI_MODEL}</code>
               </p>
             </div>
           </div>
@@ -87,7 +92,7 @@ export function ApiKeyModal({
         <div className="mt-4 rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 flex gap-2.5">
           <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
           <p className="leading-relaxed">
-            <strong>Zero-PII 보호 원칙:</strong> 학생 실명과 원본 메모는 절대 외부로 전송되지 않습니다. API에는 익명 ID(<code>S001~S300</code>)와 추상 가중치 벡터만 전달되며 <code>store: false</code>로 호출됩니다. API 키 없이도 <strong>오프라인 로컬 솔버</strong>로 100% 편성할 수 있습니다.
+            <strong>Zero-PII 보호 원칙:</strong> 학생 실명과 원본 메모는 절대 외부로 전송되지 않습니다. API에는 익명 ID(<code>S001~S300</code>)와 추상 가중치·정수 제약만 전달되며 <code>store: false</code>로 호출됩니다.
           </p>
         </div>
 
@@ -114,6 +119,47 @@ export function ApiKeyModal({
             </button>
           </div>
 
+          {/* 저장 범위 선택 (공용 PC 보안) */}
+          <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+            <div className="text-xs font-semibold text-slate-800">API 키 저장 범위</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              <label
+                className={`flex items-start gap-2 rounded-lg border p-2 cursor-pointer ${
+                  scope === 'SESSION' ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="apiKeyScope"
+                  checked={scope === 'SESSION'}
+                  onChange={() => setScope('SESSION')}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold text-slate-800">세션 전용 (권장)</div>
+                  <div className="text-[10px] text-slate-500">탭을 닫으면 자동 삭제 · 공용 PC 안전</div>
+                </div>
+              </label>
+              <label
+                className={`flex items-start gap-2 rounded-lg border p-2 cursor-pointer ${
+                  scope === 'LOCAL' ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="apiKeyScope"
+                  checked={scope === 'LOCAL'}
+                  onChange={() => setScope('LOCAL')}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold text-slate-800">이 브라우저에 기억</div>
+                  <div className="text-[10px] text-slate-500">개인 PC에서 재입력 없이 유지</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
           <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
             <input
               type="checkbox"
@@ -123,10 +169,10 @@ export function ApiKeyModal({
             />
             <div className="text-xs">
               <div className="font-semibold text-slate-800">
-                심층 최적화 모드 (thinking_level: high / 로컬 탐색 2배)
+                심층 최적화 모드 (thinking_level: high / 로컬 탐색 2배+)
               </div>
               <div className="text-slate-500 mt-0.5">
-                갈등 쌍이 많거나 정원 제약이 빡빡할 때 탐색 반복 수를 높여 더 낮은 편차의 해를 찾습니다.
+                갈등 쌍·고정 반 제약이 많을 때 탐색 횟수를 높여 위반 0건 해를 찾습니다.
               </div>
             </div>
           </label>

@@ -2,9 +2,11 @@ import { useEffect, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
+  ChevronDown,
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   FileText,
   KeyRound,
   LayoutGrid,
@@ -20,12 +22,16 @@ import {
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { BalanceMetricsDashboard } from './components/BalanceMetricsDashboard';
 import { ClassKanbanBoard } from './components/ClassKanbanBoard';
+import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { GradeImportPanel } from './components/GradeImportPanel';
+import { PlanDiffModal } from './components/PlanDiffModal';
 import { PolicyConfigPanel } from './components/PolicyConfigPanel';
 import { SnapshotModal } from './components/SnapshotModal';
+import { StudentConstraintDrawer } from './components/StudentConstraintDrawer';
 import { useClassBalance } from './hooks/useClassBalance';
 import { downloadBalanceReportHwpx } from './services/export/balanceReportHwpxBuilder';
 import { generatePromotionCsv, triggerTextDownload } from './services/export/promotionCsvExporter';
+import { downloadTeacherNoticeHwpx } from './services/export/teacherNoticeHwpxBuilder';
 
 type WorkspaceTab = 'BOARD' | 'POLICY' | 'IMPORT';
 
@@ -34,10 +40,28 @@ export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('BOARD');
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [snapshotModalOpen, setSnapshotModalOpen] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [editingStudentId, setEditingStudentId] = useState<string | null>(null);
   const [exportingHwpx, setExportingHwpx] = useState(false);
   const [highlightedAnonIds, setHighlightedAnonIds] = useState<string[]>([]);
 
-  // 스왑/저장 토스트 자동 닫기
+  // 전역 Ctrl/Cmd + Z 실행취소
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (cb.undoStack.length > 0) {
+          e.preventDefault();
+          cb.undoLastSwap();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cb.undoLastSwap, cb.undoStack.length]);
+
   useEffect(() => {
     if (!cb.lastSwapToast) return;
     const t = setTimeout(() => cb.setLastSwapToast(null), 5000);
@@ -46,36 +70,51 @@ export function App() {
 
   const handleExportCsv = () => {
     if (!cb.activePlan) return;
-    const csv = generatePromotionCsv(
-      cb.activePlan,
-      cb.students,
-      cb.roster,
-      cb.showRealNames
-    );
+    const csv = generatePromotionCsv(cb.activePlan, cb.students, cb.roster, cb.exportOptions);
     const safeGrade = cb.policy.gradeLabel.replace(/\s+/g, '');
-    const filename = `${cb.policy.academicYear}_${safeGrade}_나이스진급용_${cb.activePlan.strategyKey}.csv`;
+    const modeTag = cb.exportOptions.numberingMode === 'GENDER_SPLIT' ? '남여구분' : '통합가나다';
+    const filename = `${cb.policy.academicYear}_${safeGrade}_나이스진급용_${modeTag}_${cb.activePlan.strategyKey}.csv`;
     triggerTextDownload(csv, filename, 'text/csv;charset=utf-8');
-    cb.setLastSwapToast(
-      `나이스 진급용 CSV 내려받기 완료 (${filename} · ${cb.showRealNames ? '로컬 실명 결합' : '익명 ID'})`
-    );
+    setExportMenuOpen(false);
+    cb.setLastSwapToast(`나이스 진급용 CSV 내려받기 완료 (${filename})`);
   };
 
   const handleExportHwpx = async () => {
     if (!cb.activePlan) return;
     setExportingHwpx(true);
+    setExportMenuOpen(false);
     try {
       const filename = await downloadBalanceReportHwpx({
         plan: cb.activePlan,
         students: cb.students,
         roster: cb.roster,
         policy: cb.policy,
-        includeRealNames: cb.showRealNames,
+        exportOptions: cb.exportOptions,
+        auditLogs: cb.auditLogs,
       });
       cb.setLastSwapToast(`결재용 반 편성 보고서(.hwpx) 생성 완료: ${filename}`);
     } catch (err) {
-      cb.setErrorBanner(
-        err instanceof Error ? err.message : '.hwpx 보고서 생성 중 오류가 발생했습니다.'
-      );
+      cb.setErrorBanner(err instanceof Error ? err.message : '.hwpx 보고서 생성 오류');
+    } finally {
+      setExportingHwpx(false);
+    }
+  };
+
+  const handleExportTeacherNotice = async () => {
+    if (!cb.activePlan) return;
+    setExportingHwpx(true);
+    setExportMenuOpen(false);
+    try {
+      const filename = await downloadTeacherNoticeHwpx({
+        plan: cb.activePlan,
+        students: cb.students,
+        roster: cb.roster,
+        policy: cb.policy,
+        exportOptions: cb.exportOptions,
+      });
+      cb.setLastSwapToast(`이전 반 담임용 배정 통보표(.hwpx) 생성 완료: ${filename}`);
+    } catch (err) {
+      cb.setErrorBanner(err instanceof Error ? err.message : '담임용 통보표 생성 오류');
     } finally {
       setExportingHwpx(false);
     }
@@ -86,22 +125,24 @@ export function App() {
     setActiveTab('BOARD');
   };
 
+  const editingStudent = editingStudentId ? cb.studentMap.get(editingStudentId) ?? null : null;
+  const editingTwinMode = editingStudent?.twinGroupId
+    ? cb.policy.hardConstraints.twinGroupOverrides?.[editingStudent.twinGroupId] ?? 'SEPARATE'
+    : 'SEPARATE';
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f6f8fb] text-slate-900">
-      {/* 상단 고정 헤더 & 모드 바 */}
+      {/* 상단 고정 헤더 */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md no-print">
         <div className="mx-auto max-w-[1640px] px-4 sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-            {/* 브랜드 & Zero-PII 상태 배지 */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 py-2.5">
             <div className="flex items-center gap-3 min-w-0">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
                 <Scale className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h1 className="text-base font-bold tracking-tight text-slate-900">
-                    ClassBalance
-                  </h1>
+                  <h1 className="text-base font-bold tracking-tight text-slate-900">ClassBalance</h1>
                   <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
                     <ShieldCheck className="h-3 w-3" />
                     Zero-PII 보호
@@ -109,14 +150,13 @@ export function App() {
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
                   {cb.policy.academicYear}학년도 {cb.policy.gradeLabel} · {cb.students.length}명 → 신설 {cb.policy.targetClassCount}개 반
-                  {cb.datasetSource === 'SAMPLE' ? ' (모의 데이터 체험 중)' : ''}
+                  {cb.datasetSource === 'SAMPLE' ? ' (모의 데이터)' : ` (${cb.datasetSource})`}
                 </p>
               </div>
             </div>
 
-            {/* 우측 모드 전환 & 출력 액션 */}
-            <div className="flex flex-wrap items-center gap-2">
-              {/* 오프라인 / Gemini 모드 스위치 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* 모드 스위치 */}
               <div
                 className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5"
                 role="group"
@@ -125,19 +165,19 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => cb.setSolverMode('OFFLINE')}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
                     cb.solverMode === 'OFFLINE'
                       ? 'bg-white text-slate-900 shadow-2xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
                   <WifiOff className="h-3 w-3" />
-                  오프라인 로컬
+                  오프라인
                 </button>
                 <button
                   type="button"
                   onClick={() => cb.setSolverMode('GEMINI')}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
                     cb.solverMode === 'GEMINI'
                       ? 'bg-indigo-600 text-white shadow-2xs'
                       : 'text-slate-500 hover:text-slate-800'
@@ -148,16 +188,14 @@ export function App() {
                 </button>
               </div>
 
-              {/* 로컬 실명 토글 */}
               <button
                 type="button"
                 onClick={() => cb.setShowRealNames((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
                   cb.showRealNames
                     ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                     : 'border-emerald-300 bg-emerald-50 text-emerald-800'
                 }`}
-                title="실명은 브라우저 로컬 메모리에서만 결합됩니다."
               >
                 {cb.showRealNames ? (
                   <>
@@ -176,12 +214,11 @@ export function App() {
                 type="button"
                 onClick={() => setSnapshotModalOpen(true)}
                 className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                title="IndexedDB 스냅샷 관리"
               >
                 <Archive className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">스냅샷</span>
+                <span className="hidden lg:inline">스냅샷</span>
                 {cb.snapshots.length > 0 && (
-                  <span className="rounded-full bg-slate-100 px-1.5 text-[10px] font-semibold text-slate-600 tabular-nums">
+                  <span className="rounded-full bg-slate-100 px-1.5 text-[10px] font-semibold tabular-nums">
                     {cb.snapshots.length}
                   </span>
                 )}
@@ -197,46 +234,138 @@ export function App() {
                 }`}
               >
                 <KeyRound className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">API 키</span>
+                <span className="hidden lg:inline">API 키</span>
               </button>
 
-              <div className="h-5 w-px bg-slate-200 hidden sm:block" />
+              {/* 내보내기 드롭다운 (번호 규칙 + CSV + 결재 보고서 + 담임 통보표) */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setExportMenuOpen((v) => !v)}
+                  disabled={!cb.activePlan || exportingHwpx}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 shadow-xs disabled:opacity-50"
+                >
+                  {exportingHwpx ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  결과 내보내기
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
 
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                disabled={!cb.activePlan}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Download className="h-3.5 w-3.5" />
-                나이스 CSV
-              </button>
+                {exportMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setExportMenuOpen(false)}
+                    />
+                    <div className="absolute right-0 mt-2 z-50 w-72 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl space-y-3">
+                      <div className="space-y-2 border-b border-slate-100 pb-2.5">
+                        <div className="text-[11px] font-bold text-slate-700">
+                          신설 가번호 부여 규칙
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              cb.setExportOptions((prev) => ({ ...prev, numberingMode: 'INTEGRATED' }))
+                            }
+                            className={`rounded-lg border px-2 py-1 font-semibold ${
+                              cb.exportOptions.numberingMode === 'INTEGRATED'
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                                : 'border-slate-200 text-slate-600'
+                            }`}
+                          >
+                            통합 가나다순
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              cb.setExportOptions((prev) => ({ ...prev, numberingMode: 'GENDER_SPLIT' }))
+                            }
+                            className={`rounded-lg border px-2 py-1 font-semibold ${
+                              cb.exportOptions.numberingMode === 'GENDER_SPLIT'
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                                : 'border-slate-200 text-slate-600'
+                            }`}
+                          >
+                            남·여 분리 연번
+                          </button>
+                        </div>
+                        <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer pt-0.5">
+                          <input
+                            type="checkbox"
+                            checked={cb.exportOptions.transferOutLast}
+                            onChange={(e) =>
+                              cb.setExportOptions((prev) => ({
+                                ...prev,
+                                transferOutLast: e.target.checked,
+                              }))
+                            }
+                            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                          />
+                          전출 예정자 맨 뒤 번호 배치
+                        </label>
+                      </div>
 
-              <button
-                type="button"
-                onClick={() => void handleExportHwpx()}
-                disabled={!cb.activePlan || exportingHwpx}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 shadow-xs disabled:opacity-50"
-              >
-                {exportingHwpx ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <FileText className="h-3.5 w-3.5" />
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={handleExportCsv}
+                          className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                        >
+                          <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
+                          <div>
+                            <div>나이스 진급용 CSV</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              UTF-8 BOM · 수식 인젝션 방어 적용
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportHwpx()}
+                          className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                        >
+                          <FileText className="h-4 w-4 text-indigo-600" />
+                          <div>
+                            <div>결재용 반 편성 보고서 (.hwpx)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              검증표·5등급표·교차표·명렬·조정로그
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportTeacherNotice()}
+                          className="w-full flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                        >
+                          <FileText className="h-4 w-4 text-amber-600" />
+                          <div>
+                            <div>담임용 개별 배정 통보표 (.hwpx)</div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              이전 반별 1페이지씩 인쇄·전달용
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+                  </>
                 )}
-                결재 보고서 .hwpx
-              </button>
+              </div>
             </div>
           </div>
 
-          {/* 워크스페이스 탭 */}
+          {/* 탭 바 */}
           <div className="flex items-center justify-between gap-4 -mb-px" role="tablist" aria-label="작업 단계">
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 overflow-x-auto">
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'BOARD'}
                 onClick={() => setActiveTab('BOARD')}
-                className={`cb-tab inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold transition ${
+                className={`cb-tab whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
                   activeTab === 'BOARD' ? 'text-indigo-700' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -248,7 +377,7 @@ export function App() {
                 role="tab"
                 aria-selected={activeTab === 'POLICY'}
                 onClick={() => setActiveTab('POLICY')}
-                className={`cb-tab inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold transition ${
+                className={`cb-tab whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
                   activeTab === 'POLICY' ? 'text-indigo-700' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -260,12 +389,12 @@ export function App() {
                 role="tab"
                 aria-selected={activeTab === 'IMPORT'}
                 onClick={() => setActiveTab('IMPORT')}
-                className={`cb-tab inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold transition ${
+                className={`cb-tab whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
                   activeTab === 'IMPORT' ? 'text-indigo-700' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
                 <Upload className="h-3.5 w-3.5" />
-                기초자료 CSV &amp; Zero-PII
+                기초자료 엑셀·CSV &amp; Zero-PII
                 {!cb.zeroPiiConfirmed && (
                   <span className="h-2 w-2 rounded-full bg-amber-500" title="Zero-PII 확인 필요" />
                 )}
@@ -279,12 +408,10 @@ export function App() {
                 disabled={cb.isSolving}
                 className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 mb-1 disabled:opacity-50"
               >
-                {cb.isSolving ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Scale className="h-3 w-3" />
-                )}
-                재최적화 (A/B/C)
+                {cb.isSolving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Scale className="h-3 w-3" />}
+                {cb.isSolving && cb.solverProgress
+                  ? `탐색 ${cb.solverProgress.progressPct}%`
+                  : '재최적화 (A/B/C)'}
               </button>
             )}
           </div>
@@ -312,12 +439,17 @@ export function App() {
       <main className="flex-1 mx-auto max-w-[1640px] w-full px-4 sm:px-6 py-4 space-y-4">
         {activeTab === 'BOARD' && (
           <>
-            {/* 후보안 A/B/C 비교 탭 바 */}
             {cb.plans.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {cb.plans.map((p) => {
                   const isActive = cb.activePlan?.planId === p.planId;
                   const clean = p.hardViolations.length === 0;
+                  const badge =
+                    p.source === 'GEMINI_HYBRID'
+                      ? 'Gemini+수선'
+                      : p.source === 'GEMINI'
+                        ? 'Gemini'
+                        : '로컬';
                   return (
                     <button
                       key={p.planId}
@@ -338,7 +470,7 @@ export function App() {
                             {p.strategyLabel}
                           </span>
                           <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 shrink-0">
-                            {p.source === 'GEMINI' ? 'Gemini' : '로컬'}
+                            {badge}
                           </span>
                         </div>
                         <span className="text-base font-extrabold text-indigo-700 tabular-nums">
@@ -372,25 +504,30 @@ export function App() {
 
             {cb.activePlan ? (
               <>
-                {/* 상단: 반별 균형 비교 대시보드 */}
                 <BalanceMetricsDashboard
                   plan={cb.activePlan}
                   policy={cb.policy}
+                  auditLogs={cb.auditLogs}
+                  hasMultiplePlans={cb.plans.length >= 2}
                   onHighlightViolation={(ids) => setHighlightedAnonIds(ids)}
+                  onAutoRepair={cb.autoRepairActivePlan}
+                  onOpenPlanDiff={() => setDiffModalOpen(true)}
                 />
 
-                {/* 하단: 학급 칸반 드래그 맞교환 보드 */}
                 <ClassKanbanBoard
                   plan={cb.activePlan}
                   studentMap={cb.studentMap}
                   roster={cb.roster}
                   showRealNames={cb.showRealNames}
                   undoCount={cb.undoStack.length}
+                  swapReasonDraft={cb.swapReasonDraft}
+                  onChangeSwapReason={cb.setSwapReasonDraft}
                   highlightedAnonIds={highlightedAnonIds}
                   onClearHighlight={() => setHighlightedAnonIds([])}
                   onSwapStudents={cb.swapStudents}
                   onMoveStudent={cb.moveStudentToClass}
                   onUndo={cb.undoLastSwap}
+                  onEditStudentConstraints={(id) => setEditingStudentId(id)}
                 />
               </>
             ) : (
@@ -418,6 +555,7 @@ export function App() {
             hasApiKey={Boolean(cb.apiKey)}
             isParsingPolicy={cb.isParsingPolicy}
             isSolving={cb.isSolving}
+            solverProgress={cb.solverProgress}
             statusMessage={cb.statusMessage}
             conflictReasons={cb.conflictReasons}
             conflictSuggestions={cb.conflictSuggestions}
@@ -426,6 +564,7 @@ export function App() {
             onUpdateSoft={cb.updateSoftWeights}
             onParsePolicy={cb.parsePolicyText}
             onRunOptimization={handleRunFromPolicy}
+            onCancelOptimization={cb.cancelOptimization}
             onOpenApiKeyModal={() => setApiModalOpen(true)}
           />
         )}
@@ -435,19 +574,20 @@ export function App() {
             students={cb.students}
             roster={cb.roster}
             homonymGroups={cb.homonymGroups}
+            twinGroups={cb.twinGroups}
             datasetSource={cb.datasetSource}
             datasetEncoding={cb.datasetEncoding}
             warnings={cb.importWarnings}
             zeroPiiConfirmed={cb.zeroPiiConfirmed}
             onConfirmZeroPii={cb.setZeroPiiConfirmed}
-            onUploadCsv={cb.importCsvFile}
+            onUploadFile={cb.importSpreadsheetFile}
             onResetSample={cb.resetToSampleData}
+            onSetTwinGroupMode={cb.setTwinGroupMode}
             showRealNames={cb.showRealNames}
           />
         )}
       </main>
 
-      {/* 하단 실시간 스왑/상태 토스트 */}
       {cb.lastSwapToast && (
         <div className="fixed bottom-4 right-4 z-40 max-w-md rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-xl flex items-center gap-3 no-print">
           <span>{cb.lastSwapToast}</span>
@@ -467,6 +607,7 @@ export function App() {
         open={apiModalOpen}
         onClose={() => setApiModalOpen(false)}
         apiKey={cb.apiKey}
+        apiKeyScope={cb.apiKeyScope}
         onSaveApiKey={cb.updateApiKey}
         deepOptimization={cb.deepOptimization}
         onToggleDeepOptimization={cb.setDeepOptimization}
@@ -479,7 +620,41 @@ export function App() {
         onSave={cb.saveCurrentSnapshot}
         onRestore={cb.restoreSnapshot}
         onDelete={cb.removeSnapshot}
+        onExportEncrypted={cb.exportEncryptedBackup}
+        onImportEncrypted={cb.importEncryptedBackup}
         defaultTitle={`${cb.policy.academicYear} ${cb.policy.gradeLabel} 반 편성 (${cb.activePlan?.strategyLabel ?? '임시저장'})`}
+      />
+
+      <ColumnMappingModal
+        open={cb.mappingModalOpen}
+        spreadsheet={cb.pendingSpreadsheet}
+        initialMapping={cb.pendingMapping}
+        onChangeSheet={cb.changePendingSheet}
+        onConfirm={cb.confirmColumnMapping}
+        onClose={() => cb.setMappingModalOpen(false)}
+      />
+
+      <StudentConstraintDrawer
+        open={editingStudentId !== null}
+        student={editingStudent}
+        allStudents={cb.students}
+        roster={cb.roster}
+        targetClassCount={cb.policy.targetClassCount}
+        showRealNames={cb.showRealNames}
+        twinMode={editingTwinMode}
+        onClose={() => setEditingStudentId(null)}
+        onUpdateStudentConstraint={cb.updateStudentConstraint}
+        onToggleSeparatePair={cb.toggleSeparatePair}
+        onToggleKeepPair={cb.toggleKeepPair}
+        onSetTwinGroupMode={cb.setTwinGroupMode}
+      />
+
+      <PlanDiffModal
+        open={diffModalOpen}
+        plans={cb.plans}
+        roster={cb.roster}
+        showRealNames={cb.showRealNames}
+        onClose={() => setDiffModalOpen(false)}
       />
     </div>
   );

@@ -1,12 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
+  Ban,
   Crown,
   HeartHandshake,
+  Pin,
   Search,
+  Settings2,
   ShieldAlert,
   Sparkles,
+  Truck,
   Undo2,
   Users,
 } from 'lucide-react';
@@ -23,23 +27,37 @@ interface ClassKanbanBoardProps {
   roster: LocalGradeRoster;
   showRealNames: boolean;
   undoCount: number;
+  swapReasonDraft: string;
+  onChangeSwapReason: (reason: string) => void;
   highlightedAnonIds: string[];
   onClearHighlight: () => void;
-  onSwapStudents: (anonIdA: string, anonIdB: string) => void;
+  onSwapStudents: (anonIdA: string, anonIdB: string, source: 'DRAG' | 'CLICK') => void;
   onMoveStudent: (anonId: string, targetClassNo: number) => void;
   onUndo: () => void;
+  onEditStudentConstraints: (anonId: string) => void;
 }
 
-type ChipFilter = 'ALL' | 'VIOLATION' | 'HOMONYM' | 'SEPARATE' | 'SUPPORT' | 'LEADER' | 'BEHAVIOR';
+type ChipFilter =
+  | 'ALL'
+  | 'VIOLATION'
+  | 'HOMONYM'
+  | 'SEPARATE'
+  | 'PINNED'
+  | 'SUPPORT'
+  | 'BEHAVIOR'
+  | 'LEADER'
+  | 'TRANSFER';
 
 const FILTER_OPTIONS: Array<{ key: ChipFilter; label: string }> = [
   { key: 'ALL', label: '전체' },
-  { key: 'VIOLATION', label: '위반 학생' },
+  { key: 'VIOLATION', label: '위반' },
   { key: 'HOMONYM', label: '동명이인' },
   { key: 'SEPARATE', label: '쌍둥이·분리' },
+  { key: 'PINNED', label: '고정·배제' },
   { key: 'SUPPORT', label: '지원대상' },
-  { key: 'BEHAVIOR', label: '생활지도 2+' },
+  { key: 'BEHAVIOR', label: '지도 2+' },
   { key: 'LEADER', label: '리더' },
+  { key: 'TRANSFER', label: '전출예정' },
 ];
 
 export function ClassKanbanBoard({
@@ -48,11 +66,14 @@ export function ClassKanbanBoard({
   roster,
   showRealNames,
   undoCount,
+  swapReasonDraft,
+  onChangeSwapReason,
   highlightedAnonIds,
   onClearHighlight,
   onSwapStudents,
   onMoveStudent,
   onUndo,
+  onEditStudentConstraints,
 }: ClassKanbanBoardProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<ChipFilter>('ALL');
@@ -60,13 +81,26 @@ export function ClassKanbanBoard({
   const [dragOverClass, setDragOverClass] = useState<number | null>(null);
   const [dragOverChipId, setDragOverChipId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileClassTab, setMobileClassTab] = useState<number | 'ALL'>('ALL');
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+
+  // Esc 키로 선택 해제
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && selectedId) {
+        setSelectedId(null);
+        setLiveAnnouncement('학생 선택이 해제되었습니다.');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId]);
 
   const violatingMap = useMemo(
     () => buildViolatingStudentMap(plan.hardViolations),
     [plan.hardViolations]
   );
 
-  // 선택된 학생과 분리/동명이인/희망짝 관계인 학생 ID 세트 계산
   const selectedRelation = useMemo(() => {
     const sep = new Set<string>();
     const keep = new Set<string>();
@@ -104,12 +138,16 @@ export function ClassKanbanBoard({
         return Boolean(s.homonymGroupId);
       case 'SEPARATE':
         return Boolean(s.twinGroupId) || s.separateWith.length > 0;
+      case 'PINNED':
+        return s.pinnedClass !== undefined || Boolean(s.excludedClasses?.length);
       case 'SUPPORT':
         return s.supportTier >= 1;
       case 'BEHAVIOR':
         return s.behaviorWeight >= 2;
       case 'LEADER':
         return s.leadFlag;
+      case 'TRANSFER':
+        return Boolean(s.transferOut);
       default:
         return true;
     }
@@ -119,13 +157,14 @@ export function ClassKanbanBoard({
     if (highlightedAnonIds.length > 0) onClearHighlight();
     if (!selectedId) {
       setSelectedId(anonId);
+      setLiveAnnouncement(`${showRealNames ? roster[anonId]?.name ?? anonId : anonId} 선택됨`);
       return;
     }
     if (selectedId === anonId) {
       setSelectedId(null);
+      setLiveAnnouncement('선택 해제');
       return;
     }
-    // 다른 반 학생 클릭 시 즉시 맞교환!
     let cA = -1;
     let cB = -1;
     for (const [cStr, ids] of Object.entries(plan.classAssignments)) {
@@ -133,7 +172,8 @@ export function ClassKanbanBoard({
       if (ids.includes(anonId)) cB = Number(cStr);
     }
     if (cA !== -1 && cB !== -1 && cA !== cB) {
-      onSwapStudents(selectedId, anonId);
+      onSwapStudents(selectedId, anonId, 'CLICK');
+      setLiveAnnouncement(`${selectedId}와 ${anonId} 맞교환 완료`);
       setSelectedId(null);
     } else {
       setSelectedId(anonId);
@@ -143,8 +183,18 @@ export function ClassKanbanBoard({
   const selectedStudent = selectedId ? studentMap.get(selectedId) ?? null : null;
   const selectedEntry = selectedId ? roster[selectedId] ?? null : null;
 
+  const visibleStats =
+    mobileClassTab === 'ALL'
+      ? plan.classStats
+      : plan.classStats.filter((st) => st.classNo === mobileClassTab);
+
   return (
     <section className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+      {/* 스크린리더용 실시간 알림 */}
+      <div className="sr-only" role="status" aria-live="polite">
+        {liveAnnouncement}
+      </div>
+
       {/* 툴바 */}
       <div className="border-b border-slate-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60">
         <div className="flex flex-wrap items-center gap-2">
@@ -155,7 +205,7 @@ export function ClassKanbanBoard({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={showRealNames ? '이름·익명ID·이전반 검색' : '익명ID·이전반 검색'}
-              className="w-48 sm:w-56 rounded-xl border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+              className="w-44 sm:w-52 rounded-xl border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
             />
           </div>
           <div className="flex flex-wrap items-center gap-1">
@@ -178,14 +228,21 @@ export function ClassKanbanBoard({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={swapReasonDraft}
+            onChange={(e) => onChangeSwapReason(e.target.value)}
+            placeholder="맞교환 사유(로그 기록, 선택)"
+            className="w-40 sm:w-44 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] focus:border-indigo-500 focus:outline-none"
+          />
           {selectedStudent && (
-            <div className="hidden md:inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 border border-indigo-200 px-2.5 py-1 text-[11px] text-indigo-800">
+            <div className="hidden xl:inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 border border-indigo-200 px-2.5 py-1 text-[11px] text-indigo-800">
               <ArrowLeftRight className="h-3.5 w-3.5" />
               <strong>
                 {showRealNames ? selectedEntry?.name ?? selectedStudent.anonId : selectedStudent.anonId}
               </strong>
-              <span>선택됨 — 다른 반 학생을 클릭하면 맞교환</span>
+              <span>선택됨 (Esc 취소)</span>
               <button
                 type="button"
                 onClick={() => setSelectedId(null)}
@@ -200,7 +257,7 @@ export function ClassKanbanBoard({
             onClick={onUndo}
             disabled={undoCount === 0}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-            title="최근 맞교환/이동 실행 취소"
+            title="최근 맞교환/이동 실행 취소 (Ctrl/Cmd+Z)"
           >
             <Undo2 className="h-3.5 w-3.5" />
             실행취소{undoCount > 0 ? ` (${undoCount})` : ''}
@@ -208,29 +265,55 @@ export function ClassKanbanBoard({
         </div>
       </div>
 
-      {/* 안내 범례 */}
+      {/* 모바일/태블릿용 반 선택 탭 */}
+      <div className="md:hidden px-3 py-2 border-b border-slate-100 flex items-center gap-1 overflow-x-auto bg-white">
+        <button
+          type="button"
+          onClick={() => setMobileClassTab('ALL')}
+          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
+            mobileClassTab === 'ALL' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'
+          }`}
+        >
+          전체
+        </button>
+        {plan.classStats.map((st) => (
+          <button
+            key={st.classNo}
+            type="button"
+            onClick={() => setMobileClassTab(st.classNo)}
+            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
+              mobileClassTab === st.classNo
+                ? 'bg-indigo-600 text-white'
+                : st.violationCount > 0
+                  ? 'bg-rose-100 text-rose-800'
+                  : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {st.classNo}반
+          </button>
+        ))}
+      </div>
+
+      {/* 범례 */}
       <div className="px-4 py-1.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 bg-white">
         <div className="flex flex-wrap items-center gap-3">
           <span>
-            💡 칩을 <strong>드래그</strong>해 다른 학생 위에 놓으면 맞교환, 빈 공간에 놓으면 이동됩니다. (또는 클릭 → 클릭)
+            💡 드래그 맞교환/이동 (또는 클릭→클릭) · 톱니(⚙) 아이콘으로 <strong>반 고정/배제·페어 편집</strong>
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-full bg-sky-500" /> 남
+            <Pin className="h-3 w-3 text-indigo-600" /> 고정
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-2 rounded-full bg-pink-500" /> 여
+            <Ban className="h-3 w-3 text-rose-600" /> 배제
           </span>
           <span className="inline-flex items-center gap-1">
             <Crown className="h-3 w-3 text-amber-500" /> 리더
           </span>
           <span className="inline-flex items-center gap-1">
-            <Sparkles className="h-3 w-3 text-teal-600" /> 특수/지원
+            <Sparkles className="h-3 w-3 text-teal-600" /> 특수
           </span>
           <span className="inline-flex items-center gap-1">
-            <HeartHandshake className="h-3 w-3 text-indigo-500" /> 희망짝
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <ShieldAlert className="h-3 w-3 text-rose-500" /> 분리·동명
+            <Truck className="h-3 w-3 text-amber-600" /> 전출
           </span>
         </div>
         {highlightedAnonIds.length > 0 && (
@@ -244,16 +327,15 @@ export function ClassKanbanBoard({
         )}
       </div>
 
-      {/* 학급 칸반 컬럼 그리드 */}
+      {/* 칸반 컬럼 그리드 */}
       <div className="kanban-scroll overflow-x-auto p-3.5 bg-slate-50/40">
-        <div className="flex gap-3 min-w-max items-start">
-          {plan.classStats.map((stat) => {
+        <div className={`flex gap-3 ${mobileClassTab === 'ALL' ? 'min-w-max' : ''} items-start`}>
+          {visibleStats.map((stat) => {
             const ids = plan.classAssignments[stat.classNo] ?? [];
             const members = ids
               .map((id) => studentMap.get(id))
               .filter((s): s is AnonymizedStudent => s !== undefined);
 
-            // 정렬: 위반 우선 → 이름 가나다순(또는 익명ID)
             const sorted = [...members].sort((a, b) => {
               const va = violatingMap.has(a.anonId) ? 0 : 1;
               const vb = violatingMap.has(b.anonId) ? 0 : 1;
@@ -290,20 +372,13 @@ export function ClassKanbanBoard({
                   }
                   setDraggingId(null);
                 }}
-                className={`w-[216px] shrink-0 rounded-2xl border bg-white transition flex flex-col max-h-[540px] ${
+                className={`${mobileClassTab === 'ALL' ? 'w-[220px] shrink-0' : 'w-full'} rounded-2xl border bg-white transition flex flex-col max-h-[540px] ${
                   dragOverClass === stat.classNo ? 'kanban-drop-active' : ''
-                } ${
-                  hasColViolation
-                    ? 'border-rose-300 shadow-xs'
-                    : 'border-slate-200'
-                }`}
+                } ${hasColViolation ? 'border-rose-300 shadow-xs' : 'border-slate-200'}`}
               >
-                {/* 컬럼 헤더 */}
                 <div
                   className={`p-3 border-b rounded-t-2xl ${
-                    hasColViolation
-                      ? 'bg-rose-50/90 border-rose-200'
-                      : 'bg-slate-50/80 border-slate-100'
+                    hasColViolation ? 'bg-rose-50/90 border-rose-200' : 'bg-slate-50/80 border-slate-100'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -343,7 +418,6 @@ export function ClassKanbanBoard({
                   )}
                 </div>
 
-                {/* 학생 칩 리스트 */}
                 <div className="kanban-scroll overflow-y-auto p-2 space-y-1.5 flex-1">
                   {sorted.map((student) => {
                     const entry = roster[student.anonId];
@@ -355,8 +429,8 @@ export function ClassKanbanBoard({
                     const isKeepPeer = selectedRelation.keep.has(student.anonId);
                     const isHighlighted = highlightSet.has(student.anonId);
                     const isDragging = draggingId === student.anonId;
-                    const isDropTarget = dragOverChipId === student.anonId && draggingId !== student.anonId;
-
+                    const isDropTarget =
+                      dragOverChipId === student.anonId && draggingId !== student.anonId;
                     const displayLabel = showRealNames
                       ? entry?.name ?? student.anonId
                       : student.anonId;
@@ -391,14 +465,18 @@ export function ClassKanbanBoard({
                           setDragOverClass(null);
                           setDraggingId(null);
                           if (sourceId && sourceId !== student.anonId) {
-                            onSwapStudents(sourceId, student.anonId);
+                            onSwapStudents(sourceId, student.anonId, 'DRAG');
                           }
                         }}
                         onClick={() => handleChipClick(student.anonId)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          onEditStudentConstraints(student.anonId);
+                        }}
                         title={
                           isViolating
                             ? violations.map((v) => v.message).join('\n')
-                            : `${student.anonId} · 이전 ${student.prevClass}-${entry?.prevNo ?? ''} · 학력 ${student.academicScore} · 생활지도 ${student.behaviorWeight}${entry?.localNote ? `\n메모: ${entry.localNote}` : ''}`
+                            : `${student.anonId} · 이전 ${student.prevClass}-${entry?.prevNo ?? ''} · 학력 ${student.academicScore} · 지도 ${student.behaviorWeight}${entry?.constraintReason ? `\n사유: ${entry.constraintReason}` : ''}${entry?.localNote ? `\n메모: ${entry.localNote}` : ''}`
                         }
                         className={`group rounded-xl border px-2.5 py-1.5 cursor-grab active:cursor-grabbing select-none transition ${
                           !visible ? 'opacity-20' : ''
@@ -418,7 +496,7 @@ export function ClassKanbanBoard({
                                       : 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-slate-50/70'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center justify-between gap-1">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
                               className={`inline-block h-2 w-2 rounded-full shrink-0 ${
@@ -435,18 +513,32 @@ export function ClassKanbanBoard({
                             )}
                           </div>
                           <div className="flex items-center gap-0.5 shrink-0">
-                            {isViolating && (
-                              <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
+                            {isViolating && <AlertCircle className="h-3.5 w-3.5 text-rose-600" />}
+                            {student.pinnedClass !== undefined && (
+                              <Pin className="h-3 w-3 text-indigo-600" />
                             )}
-                            {student.leadFlag && (
-                              <Crown className="h-3 w-3 text-amber-500" />
+                            {student.excludedClasses && student.excludedClasses.length > 0 && (
+                              <Ban className="h-3 w-3 text-rose-500" />
                             )}
+                            {student.leadFlag && <Crown className="h-3 w-3 text-amber-500" />}
                             {student.supportTier >= 2 && (
                               <Sparkles className="h-3 w-3 text-teal-600" />
                             )}
+                            {student.transferOut && <Truck className="h-3 w-3 text-amber-600" />}
                             {student.keepWith.length > 0 && (
                               <HeartHandshake className="h-3 w-3 text-indigo-400" />
                             )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onEditStudentConstraints(student.anonId);
+                              }}
+                              aria-label={`${displayLabel} 제약 편집`}
+                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 transition"
+                            >
+                              <Settings2 className="h-3 w-3" />
+                            </button>
                           </div>
                         </div>
 
@@ -479,18 +571,14 @@ export function ClassKanbanBoard({
                               </span>
                             )}
                             {!student.twinGroupId && student.separateWith.length > 0 && (
-                              <span className="rounded bg-rose-100 px-1 text-[9px] font-semibold text-rose-700">
+                              <span className="rounded bg-rose-100 px-1 text-[9px] font-semibold text-rose-700 inline-flex items-center gap-0.5">
+                                <ShieldAlert className="h-2.5 w-2.5" />
                                 분리
                               </span>
                             )}
                             {student.supportTier === 2 && (
                               <span className="rounded bg-teal-100 px-1 text-[9px] font-semibold text-teal-800">
                                 특수
-                              </span>
-                            )}
-                            {student.supportTier === 1 && (
-                              <span className="rounded bg-slate-100 px-1 text-[9px] font-medium text-slate-600">
-                                지원
                               </span>
                             )}
                           </div>

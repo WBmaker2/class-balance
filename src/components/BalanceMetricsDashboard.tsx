@@ -1,36 +1,63 @@
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Info, Scale } from 'lucide-react';
-import type { GradeAssignmentPlan, GradePolicy } from '../types/classBalance';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  GitCompare,
+  History,
+  Info,
+  Scale,
+  Wrench,
+} from 'lucide-react';
+import type { AuditLogEntry, GradeAssignmentPlan, GradePolicy } from '../types/classBalance';
+import { PrevClassHeatmap } from './PrevClassHeatmap';
 
 interface BalanceMetricsDashboardProps {
   plan: GradeAssignmentPlan;
   policy: GradePolicy;
+  auditLogs: AuditLogEntry[];
+  hasMultiplePlans: boolean;
   onHighlightViolation?: (anonIds: string[]) => void;
+  onAutoRepair?: () => void;
+  onOpenPlanDiff?: () => void;
 }
 
-type MetricChartKey = 'gender' | 'academic' | 'behavior' | 'leader' | 'capacity';
+type ViewKey = 'academic' | 'tiers' | 'gender' | 'behavior' | 'leader' | 'capacity' | 'table' | 'heatmap' | 'audit';
 
-const CHART_TABS: Array<{ key: MetricChartKey; label: string }> = [
+const VIEW_TABS: Array<{ key: ViewKey; label: string }> = [
   { key: 'academic', label: '학력 평균' },
+  { key: 'tiers', label: '학력 5등급 분포' },
   { key: 'gender', label: '남학생 비율(%)' },
   { key: 'behavior', label: '생활지도 합' },
   { key: 'leader', label: '리더 수' },
   { key: 'capacity', label: '인원/유효정원' },
+  { key: 'heatmap', label: '이전반 교차 히트맵' },
+  { key: 'table', label: '전체 비교표' },
 ];
+
+const TIER_COLORS: Record<1 | 2 | 3 | 4 | 5, string> = {
+  1: '#e11d48',
+  2: '#f59e0b',
+  3: '#94a3b8',
+  4: '#3b82f6',
+  5: '#4f46e5',
+};
 
 export function BalanceMetricsDashboard({
   plan,
   policy,
+  auditLogs,
+  hasMultiplePlans,
   onHighlightViolation,
+  onAutoRepair,
+  onOpenPlanDiff,
 }: BalanceMetricsDashboardProps) {
-  const [chartMetric, setChartMetric] = useState<MetricChartKey>('academic');
-  const [showTable, setShowTable] = useState(false);
+  const [activeView, setActiveView] = useState<ViewKey>('academic');
 
   const isClean = plan.hardViolations.length === 0;
   const stats = plan.classStats;
 
-  const getChartData = () => {
-    switch (chartMetric) {
+  const getBarChartData = () => {
+    switch (activeView) {
       case 'academic': {
         const vals = stats.map((s) => s.academicMean);
         const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
@@ -107,7 +134,7 @@ export function BalanceMetricsDashboard({
           })),
         };
       }
-      case 'capacity': {
+      default: {
         const vals = stats.map((s) => s.totalCount);
         const max = Math.max(...stats.map((s) => Math.max(s.totalCount, s.effectiveCapacity)), 10) + 2;
         const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
@@ -129,12 +156,20 @@ export function BalanceMetricsDashboard({
     }
   };
 
-  const chart = getChartData();
-  const avgPct = Math.max(0, Math.min(100, ((chart.avg - chart.min) / (chart.max - chart.min)) * 100));
+  const isSimpleBar =
+    activeView === 'academic' ||
+    activeView === 'gender' ||
+    activeView === 'behavior' ||
+    activeView === 'leader' ||
+    activeView === 'capacity';
+  const chart = isSimpleBar ? getBarChartData() : null;
+  const avgPct = chart
+    ? Math.max(0, Math.min(100, ((chart.avg - chart.min) / (chart.max - chart.min)) * 100))
+    : 50;
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
-      {/* 상단 핵심 KPI 스트립 */}
+      {/* KPI 스트립 */}
       <div className="grid grid-cols-2 md:grid-cols-6 divide-y md:divide-y-0 md:divide-x divide-slate-100 border-b border-slate-100">
         <div className="p-3.5 flex items-center gap-3">
           <div
@@ -157,16 +192,10 @@ export function BalanceMetricsDashboard({
           <div className="text-[11px] font-medium text-slate-500">Hard 제약 검증</div>
           <div
             className={`mt-1 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold tabular-nums ${
-              isClean
-                ? 'bg-emerald-100 text-emerald-800'
-                : 'bg-rose-100 text-rose-800'
+              isClean ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
             }`}
           >
-            {isClean ? (
-              <CheckCircle2 className="h-3.5 w-3.5" />
-            ) : (
-              <AlertTriangle className="h-3.5 w-3.5" />
-            )}
+            {isClean ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
             위반 {plan.hardViolations.length}건
           </div>
         </div>
@@ -180,11 +209,13 @@ export function BalanceMetricsDashboard({
         </div>
 
         <div className="p-3.5">
-          <div className="text-[11px] font-medium text-slate-500">학력 평균 편차</div>
+          <div className="text-[11px] font-medium text-slate-500">학력 평균 · 등급폭</div>
           <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
             ±{plan.metrics.academicMeanStd.toFixed(2)}점
           </div>
-          <div className="text-[10px] text-slate-400">최대폭 {plan.metrics.academicMeanRange.toFixed(2)}점</div>
+          <div className="text-[10px] text-slate-400">
+            5등급 편차합 {plan.metrics.academicTierSpread}명
+          </div>
         </div>
 
         <div className="p-3.5">
@@ -207,48 +238,56 @@ export function BalanceMetricsDashboard({
         </div>
       </div>
 
-      {/* 위반 발생 시 즉시 경고 배너 */}
+      {/* 위반 발생 시 즉시 경고 + 원클릭 자동 수선 */}
       {!isClean && (
-        <div className="border-b border-rose-200 bg-rose-50 px-4 py-2.5 flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-800 shrink-0">
-            <AlertTriangle className="h-4 w-4 text-rose-600" />
-            즉시 해결 필요한 위반:
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {plan.hardViolations.slice(0, 6).map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => onHighlightViolation?.(v.anonIds)}
-                className="rounded-lg border border-rose-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-100 transition"
-                title="클릭 시 해당 학생을 보드에서 강조 표시"
-              >
-                {v.message}
-              </button>
-            ))}
-            {plan.hardViolations.length > 6 && (
-              <span className="text-[11px] text-rose-700 self-center">
-                외 {plan.hardViolations.length - 6}건
-              </span>
-            )}
+        <div className="border-b border-rose-200 bg-rose-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-800 shrink-0">
+              <AlertTriangle className="h-4 w-4 text-rose-600" />
+              즉시 해결 필요한 위반:
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {plan.hardViolations.slice(0, 5).map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => onHighlightViolation?.(v.anonIds)}
+                  className="rounded-lg border border-rose-300 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-100 transition"
+                >
+                  {v.message}
+                </button>
+              ))}
+              {plan.hardViolations.length > 5 && (
+                <span className="text-[11px] text-rose-700 self-center">
+                  외 {plan.hardViolations.length - 5}건
+                </span>
+              )}
+            </div>
           </div>
+          {onAutoRepair && (
+            <button
+              type="button"
+              onClick={onAutoRepair}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 shrink-0 shadow-xs"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              위반 자동 수선
+            </button>
+          )}
         </div>
       )}
 
-      {/* 차트 & 통계 테이블 전환 영역 */}
+      {/* 차트·히트맵·비교표·감사로그 탭 */}
       <div className="p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {CHART_TABS.map((t) => (
+          <div className="flex flex-wrap items-center gap-1">
+            {VIEW_TABS.map((t) => (
               <button
                 key={t.key}
                 type="button"
-                onClick={() => {
-                  setChartMetric(t.key);
-                  setShowTable(false);
-                }}
+                onClick={() => setActiveView(t.key)}
                 className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                  !showTable && chartMetric === t.key
+                  activeView === t.key
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                 }`}
@@ -256,27 +295,123 @@ export function BalanceMetricsDashboard({
                 {t.label}
               </button>
             ))}
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-500">
-              <Info className="h-3.5 w-3.5" />
-              {plan.strategyDescription}
-            </span>
             <button
               type="button"
-              onClick={() => setShowTable((v) => !v)}
-              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                showTable
-                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              onClick={() => setActiveView('audit')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                activeView === 'audit'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}
             >
-              {showTable ? '막대 차트 보기' : '전체 비교표'}
+              <History className="h-3 w-3" />
+              조정 이력 ({auditLogs.length})
             </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {hasMultiplePlans && onOpenPlanDiff && (
+              <button
+                type="button"
+                onClick={onOpenPlanDiff}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+              >
+                <GitCompare className="h-3.5 w-3.5" />
+                후보안 Diff
+              </button>
+            )}
           </div>
         </div>
 
-        {showTable ? (
+        {/* 학력 5단계 스택 바 차트 */}
+        {activeView === 'tiers' && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span className="font-medium text-slate-700">
+                신설 반별 학력 5단계 구간 분포 (평균 착시 방지)
+              </span>
+              <div className="flex items-center gap-2.5 text-[10px]">
+                {([5, 4, 3, 2, 1] as const).map((tier) => (
+                  <span key={tier} className="inline-flex items-center gap-1">
+                    <span
+                      style={{ backgroundColor: TIER_COLORS[tier] }}
+                      className="inline-block h-2.5 w-2.5 rounded-sm"
+                    />
+                    {tier}등급
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-100 p-3 space-y-2">
+              {stats.map((st) => {
+                const total = Math.max(1, st.totalCount);
+                return (
+                  <div key={st.classNo} className="flex items-center gap-3 text-xs tabular-nums">
+                    <span className="w-10 font-bold text-slate-800 shrink-0">{st.classNo}반</span>
+                    <div className="flex-1 flex h-6 rounded-lg overflow-hidden bg-slate-200/70">
+                      {([5, 4, 3, 2, 1] as const).map((tier) => {
+                        const cnt = st.academicTierCounts[tier];
+                        if (cnt === 0) return null;
+                        const pct = (cnt / total) * 100;
+                        return (
+                          <div
+                            key={tier}
+                            style={{ width: `${pct}%`, backgroundColor: TIER_COLORS[tier] }}
+                            className="flex items-center justify-center text-[10px] font-bold text-white"
+                            title={`${st.classNo}반 ${tier}등급: ${cnt}명 (${pct.toFixed(1)}%)`}
+                          >
+                            {cnt >= 2 ? cnt : ''}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <span className="w-20 text-right text-[11px] text-slate-500 shrink-0">
+                      평균 {st.academicMean.toFixed(1)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 이전반 → 신설반 교차 히트맵 */}
+        {activeView === 'heatmap' && <PrevClassHeatmap plan={plan} policy={policy} />}
+
+        {/* 수동 조정 이력 */}
+        {activeView === 'audit' && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/50 max-h-48 overflow-y-auto">
+            {auditLogs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                아직 수동 맞교환·자동 수선 이력이 없습니다. (변경 사항은 결재용 .hwpx 부록에 자동 수록됩니다)
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-200/70 text-xs">
+                {auditLogs.map((entry) => (
+                  <li key={entry.id} className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-slate-700">
+                        {entry.source}
+                      </span>
+                      <span className="font-medium text-slate-800">{entry.summary}</span>
+                      {entry.reason && (
+                        <span className="rounded bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 text-[10px] text-indigo-700">
+                          사유: {entry.reason}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                      {new Date(entry.timestamp).toLocaleTimeString('ko-KR')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* 전체 비교표 */}
+        {activeView === 'table' && (
           <div className="cb-table-wrap">
             <table className="cb-table text-xs tabular-nums">
               <thead>
@@ -300,11 +435,7 @@ export function BalanceMetricsDashboard({
                       {st.classNo}반
                     </th>
                     <td className="px-3 py-2 text-center">
-                      <span
-                        className={
-                          st.totalCount > st.effectiveCapacity ? 'font-bold text-rose-600' : ''
-                        }
-                      >
+                      <span className={st.totalCount > st.effectiveCapacity ? 'font-bold text-rose-600' : ''}>
                         {st.totalCount}
                       </span>{' '}
                       / {st.effectiveCapacity}
@@ -323,8 +454,7 @@ export function BalanceMetricsDashboard({
                       <span className="text-slate-400">({st.academicStd.toFixed(1)})</span>
                     </td>
                     <td className="px-3 py-2 text-center">
-                      {st.behaviorSum}점{' '}
-                      <span className="text-slate-400">({st.highBehaviorCount})</span>
+                      {st.behaviorSum}점 <span className="text-slate-400">({st.highBehaviorCount})</span>
                     </td>
                     <td className="px-3 py-2 text-center">
                       {st.supportCount}명{' '}
@@ -333,9 +463,7 @@ export function BalanceMetricsDashboard({
                       )}
                     </td>
                     <td className="px-3 py-2 text-center">{st.leaderCount}명</td>
-                    <td className="px-3 py-2 text-center text-slate-500">
-                      {st.isolatedStudentCount}명
-                    </td>
+                    <td className="px-3 py-2 text-center text-slate-500">{st.isolatedStudentCount}명</td>
                     <td className="px-3 py-2 text-center">
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -351,12 +479,19 @@ export function BalanceMetricsDashboard({
                 ))}
               </tbody>
             </table>
-            <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-500">
-              ※ 고립 위험: 이전 반 친구가 최소 기준({policy.hardConstraints.minPrevClassmates}명) 미만인 학생 수
+            <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
+              <span>※ 고립 위험: 이전 반 친구가 최소 기준({policy.hardConstraints.minPrevClassmates}명) 미만인 학생 수</span>
+              <span className="inline-flex items-center gap-1">
+                <Info className="h-3 w-3" />
+                {plan.strategyDescription}
+              </span>
             </div>
           </div>
-        ) : (
-          <div className="relative pt-2 pb-1">
+        )}
+
+        {/* 단순 막대 차트 */}
+        {chart && (
+          <div className="pt-1">
             <div className="flex items-center justify-between text-[11px] text-slate-500 mb-2">
               <span className="font-medium text-slate-700">{chart.title}</span>
               <span className="tabular-nums">
@@ -364,9 +499,7 @@ export function BalanceMetricsDashboard({
               </span>
             </div>
             <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 pt-4 pb-3">
-              {/* 바 영역 + 평균 기준선 */}
               <div className="pt-1">
-                {/* 값 라벨 행 */}
                 <div className="flex items-end justify-around gap-2 mb-1">
                   {chart.bars.map((bar) => (
                     <div key={bar.classNo} className="flex-1 min-w-0 text-center">
@@ -376,7 +509,6 @@ export function BalanceMetricsDashboard({
                     </div>
                   ))}
                 </div>
-                {/* 막대 트랙 (평균 기준선 정확히 정렬) */}
                 <div className="relative h-24 flex items-end justify-around gap-2">
                   <div
                     style={{ bottom: `${avgPct}%` }}
@@ -404,13 +536,9 @@ export function BalanceMetricsDashboard({
                   })}
                 </div>
               </div>
-              {/* 하단 반 번호 및 보조 라벨 행 (클리핑 방지) */}
               <div className="mt-2 pt-1.5 border-t border-slate-200/80 flex items-start justify-around gap-2">
                 {chart.bars.map((bar) => (
-                  <div
-                    key={bar.classNo}
-                    className="flex flex-col items-center flex-1 min-w-0 text-center"
-                  >
+                  <div key={bar.classNo} className="flex flex-col items-center flex-1 min-w-0 text-center">
                     <span className="text-[11px] font-semibold text-slate-800 leading-tight">
                       {bar.classNo}반
                     </span>
