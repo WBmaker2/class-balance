@@ -1,0 +1,431 @@
+import { useState } from 'react';
+import { AlertTriangle, CheckCircle2, Info, Scale } from 'lucide-react';
+import type { GradeAssignmentPlan, GradePolicy } from '../types/classBalance';
+
+interface BalanceMetricsDashboardProps {
+  plan: GradeAssignmentPlan;
+  policy: GradePolicy;
+  onHighlightViolation?: (anonIds: string[]) => void;
+}
+
+type MetricChartKey = 'gender' | 'academic' | 'behavior' | 'leader' | 'capacity';
+
+const CHART_TABS: Array<{ key: MetricChartKey; label: string }> = [
+  { key: 'academic', label: '학력 평균' },
+  { key: 'gender', label: '남학생 비율(%)' },
+  { key: 'behavior', label: '생활지도 합' },
+  { key: 'leader', label: '리더 수' },
+  { key: 'capacity', label: '인원/유효정원' },
+];
+
+export function BalanceMetricsDashboard({
+  plan,
+  policy,
+  onHighlightViolation,
+}: BalanceMetricsDashboardProps) {
+  const [chartMetric, setChartMetric] = useState<MetricChartKey>('academic');
+  const [showTable, setShowTable] = useState(false);
+
+  const isClean = plan.hardViolations.length === 0;
+  const stats = plan.classStats;
+
+  const getChartData = () => {
+    switch (chartMetric) {
+      case 'academic': {
+        const vals = stats.map((s) => s.academicMean);
+        const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+        const min = Math.floor(Math.min(...vals, avg - 2) - 1);
+        const max = Math.ceil(Math.max(...vals, avg + 2) + 1);
+        return {
+          title: '신설 반별 학력 평균 비교',
+          unit: '점',
+          avg,
+          min,
+          max: Math.max(min + 1, max),
+          bars: stats.map((s) => ({
+            classNo: s.classNo,
+            value: s.academicMean,
+            display: s.academicMean.toFixed(1),
+            sub: `SD ${s.academicStd.toFixed(1)}`,
+            color: '#4f46e5',
+          })),
+        };
+      }
+      case 'gender': {
+        const vals = stats.map((s) => s.genderRatioMalePct);
+        const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+        return {
+          title: '신설 반별 남학생 비율(%) 비교',
+          unit: '%',
+          avg,
+          min: 0,
+          max: 100,
+          bars: stats.map((s) => ({
+            classNo: s.classNo,
+            value: s.genderRatioMalePct,
+            display: `${s.genderRatioMalePct.toFixed(1)}%`,
+            sub: `${s.maleCount}/${s.femaleCount}`,
+            color: '#0284c7',
+          })),
+        };
+      }
+      case 'behavior': {
+        const vals = stats.map((s) => s.behaviorSum);
+        const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+        const max = Math.max(4, Math.ceil(Math.max(...vals) * 1.25));
+        return {
+          title: '신설 반별 생활지도 가중치 합계',
+          unit: '점',
+          avg,
+          min: 0,
+          max,
+          bars: stats.map((s) => ({
+            classNo: s.classNo,
+            value: s.behaviorSum,
+            display: `${s.behaviorSum}`,
+            sub: `집중 ${s.highBehaviorCount}`,
+            color: '#d97706',
+          })),
+        };
+      }
+      case 'leader': {
+        const vals = stats.map((s) => s.leaderCount);
+        const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+        const max = Math.max(3, Math.ceil(Math.max(...vals) * 1.3));
+        return {
+          title: '신설 반별 리더(임원 후보) 수',
+          unit: '명',
+          avg,
+          min: 0,
+          max,
+          bars: stats.map((s) => ({
+            classNo: s.classNo,
+            value: s.leaderCount,
+            display: `${s.leaderCount}명`,
+            sub: '',
+            color: '#059669',
+          })),
+        };
+      }
+      case 'capacity': {
+        const vals = stats.map((s) => s.totalCount);
+        const max = Math.max(...stats.map((s) => Math.max(s.totalCount, s.effectiveCapacity)), 10) + 2;
+        const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+        return {
+          title: '신설 반별 배정 인원 / 유효 정원 (감축 반영)',
+          unit: '명',
+          avg,
+          min: 0,
+          max,
+          bars: stats.map((s) => ({
+            classNo: s.classNo,
+            value: s.totalCount,
+            display: `${s.totalCount}/${s.effectiveCapacity}`,
+            sub: s.reductionApplied > 0 ? `감축 -${s.reductionApplied}` : '기준정원',
+            color: s.totalCount > s.effectiveCapacity ? '#e11d48' : s.reductionApplied > 0 ? '#0d9488' : '#334155',
+          })),
+        };
+      }
+    }
+  };
+
+  const chart = getChartData();
+  const avgPct = Math.max(0, Math.min(100, ((chart.avg - chart.min) / (chart.max - chart.min)) * 100));
+
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+      {/* 상단 핵심 KPI 스트립 */}
+      <div className="grid grid-cols-2 md:grid-cols-6 divide-y md:divide-y-0 md:divide-x divide-slate-100 border-b border-slate-100">
+        <div className="p-3.5 flex items-center gap-3">
+          <div
+            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+              isClean ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+            }`}
+          >
+            <Scale className="h-5 w-5" />
+          </div>
+          <div>
+            <div className="text-[11px] font-medium text-slate-500">균형 지수</div>
+            <div className="text-xl font-bold text-slate-900 tabular-nums leading-tight">
+              {plan.metrics.globalBalanceScore}
+              <span className="text-xs font-medium text-slate-400"> /100</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">Hard 제약 검증</div>
+          <div
+            className={`mt-1 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold tabular-nums ${
+              isClean
+                ? 'bg-emerald-100 text-emerald-800'
+                : 'bg-rose-100 text-rose-800'
+            }`}
+          >
+            {isClean ? (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5" />
+            )}
+            위반 {plan.hardViolations.length}건
+          </div>
+        </div>
+
+        <div className="p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">성비 편차 (SD)</div>
+          <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+            {plan.metrics.maleRatioStdPct.toFixed(1)}%
+          </div>
+          <div className="text-[10px] text-slate-400">반별 남학생 비율</div>
+        </div>
+
+        <div className="p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">학력 평균 편차</div>
+          <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+            ±{plan.metrics.academicMeanStd.toFixed(2)}점
+          </div>
+          <div className="text-[10px] text-slate-400">최대폭 {plan.metrics.academicMeanRange.toFixed(2)}점</div>
+        </div>
+
+        <div className="p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">생활지도 합 편차</div>
+          <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+            폭 {plan.metrics.behaviorSumRange}점
+          </div>
+          <div className="text-[10px] text-slate-400">SD {plan.metrics.behaviorSumStd.toFixed(2)}</div>
+        </div>
+
+        <div className="p-3.5">
+          <div className="text-[11px] font-medium text-slate-500">희망 짝 · 리더 폭</div>
+          <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+            {plan.metrics.keptPairSuccessCount}/{plan.metrics.keptPairTotalCount}
+            <span className="text-xs font-medium text-slate-400 ml-1">쌍</span>
+          </div>
+          <div className="text-[10px] text-slate-400">
+            리더 폭 {plan.metrics.leaderCountRange}명 · 고립 {plan.metrics.totalIsolatedStudents}명
+          </div>
+        </div>
+      </div>
+
+      {/* 위반 발생 시 즉시 경고 배너 */}
+      {!isClean && (
+        <div className="border-b border-rose-200 bg-rose-50 px-4 py-2.5 flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-800 shrink-0">
+            <AlertTriangle className="h-4 w-4 text-rose-600" />
+            즉시 해결 필요한 위반:
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {plan.hardViolations.slice(0, 6).map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => onHighlightViolation?.(v.anonIds)}
+                className="rounded-lg border border-rose-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-100 transition"
+                title="클릭 시 해당 학생을 보드에서 강조 표시"
+              >
+                {v.message}
+              </button>
+            ))}
+            {plan.hardViolations.length > 6 && (
+              <span className="text-[11px] text-rose-700 self-center">
+                외 {plan.hardViolations.length - 6}건
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 차트 & 통계 테이블 전환 영역 */}
+      <div className="p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CHART_TABS.map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => {
+                  setChartMetric(t.key);
+                  setShowTable(false);
+                }}
+                className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  !showTable && chartMetric === t.key
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-500">
+              <Info className="h-3.5 w-3.5" />
+              {plan.strategyDescription}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowTable((v) => !v)}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                showTable
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              {showTable ? '막대 차트 보기' : '전체 비교표'}
+            </button>
+          </div>
+        </div>
+
+        {showTable ? (
+          <div className="cb-table-wrap">
+            <table className="cb-table text-xs tabular-nums">
+              <thead>
+                <tr className="text-slate-600">
+                  <th className="px-3 py-2 text-left font-semibold">신설 반</th>
+                  <th className="px-3 py-2 text-center font-semibold">배정/유효정원</th>
+                  <th className="px-3 py-2 text-center font-semibold">남 / 여</th>
+                  <th className="px-3 py-2 text-center font-semibold">남학생비</th>
+                  <th className="px-3 py-2 text-center font-semibold">학력 평균 (SD)</th>
+                  <th className="px-3 py-2 text-center font-semibold">생활지도 합 (집중)</th>
+                  <th className="px-3 py-2 text-center font-semibold">지원 (특수)</th>
+                  <th className="px-3 py-2 text-center font-semibold">리더</th>
+                  <th className="px-3 py-2 text-center font-semibold">고립 위험</th>
+                  <th className="px-3 py-2 text-center font-semibold">위반</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {stats.map((st) => (
+                  <tr key={st.classNo} className="hover:bg-slate-50/80">
+                    <th className="px-3 py-2 text-left font-semibold text-slate-900">
+                      {st.classNo}반
+                    </th>
+                    <td className="px-3 py-2 text-center">
+                      <span
+                        className={
+                          st.totalCount > st.effectiveCapacity ? 'font-bold text-rose-600' : ''
+                        }
+                      >
+                        {st.totalCount}
+                      </span>{' '}
+                      / {st.effectiveCapacity}
+                      {st.reductionApplied > 0 && (
+                        <span className="ml-1 rounded bg-teal-50 px-1 py-0.5 text-[10px] font-semibold text-teal-700">
+                          -{st.reductionApplied}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      {st.maleCount} / {st.femaleCount}
+                    </td>
+                    <td className="px-3 py-2 text-center">{st.genderRatioMalePct.toFixed(1)}%</td>
+                    <td className="px-3 py-2 text-center font-medium">
+                      {st.academicMean.toFixed(2)}{' '}
+                      <span className="text-slate-400">({st.academicStd.toFixed(1)})</span>
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      {st.behaviorSum}점{' '}
+                      <span className="text-slate-400">({st.highBehaviorCount})</span>
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      {st.supportCount}명{' '}
+                      {st.supportTier2Count > 0 && (
+                        <span className="text-teal-700 font-semibold">(특{st.supportTier2Count})</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-center">{st.leaderCount}명</td>
+                    <td className="px-3 py-2 text-center text-slate-500">
+                      {st.isolatedStudentCount}명
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                          st.violationCount === 0
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-rose-100 text-rose-700'
+                        }`}
+                      >
+                        {st.violationCount}건
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-500">
+              ※ 고립 위험: 이전 반 친구가 최소 기준({policy.hardConstraints.minPrevClassmates}명) 미만인 학생 수
+            </div>
+          </div>
+        ) : (
+          <div className="relative pt-2 pb-1">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 mb-2">
+              <span className="font-medium text-slate-700">{chart.title}</span>
+              <span className="tabular-nums">
+                평균 기준선: <strong>{chart.avg.toFixed(1)}{chart.unit}</strong>
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 pt-4 pb-3">
+              {/* 바 영역 + 평균 기준선 */}
+              <div className="pt-1">
+                {/* 값 라벨 행 */}
+                <div className="flex items-end justify-around gap-2 mb-1">
+                  {chart.bars.map((bar) => (
+                    <div key={bar.classNo} className="flex-1 min-w-0 text-center">
+                      <span className="text-[11px] font-bold text-slate-800 tabular-nums whitespace-nowrap">
+                        {bar.display}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {/* 막대 트랙 (평균 기준선 정확히 정렬) */}
+                <div className="relative h-24 flex items-end justify-around gap-2">
+                  <div
+                    style={{ bottom: `${avgPct}%` }}
+                    className="pointer-events-none absolute inset-x-0 border-t border-dashed border-slate-500/70 z-20"
+                  />
+                  {chart.bars.map((bar) => {
+                    const pct = Math.max(
+                      8,
+                      Math.min(100, ((bar.value - chart.min) / (chart.max - chart.min)) * 100)
+                    );
+                    return (
+                      <div
+                        key={bar.classNo}
+                        className="relative z-10 flex flex-col items-center flex-1 min-w-0 h-full justify-end"
+                      >
+                        <div className="w-full max-w-[46px] h-full flex items-end">
+                          <div
+                            style={{ height: `${pct}%`, backgroundColor: bar.color }}
+                            className="w-full rounded-t-md transition-all duration-300 shadow-2xs"
+                            title={`${bar.classNo}반: ${bar.display}${bar.sub ? ` (${bar.sub})` : ''}`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              {/* 하단 반 번호 및 보조 라벨 행 (클리핑 방지) */}
+              <div className="mt-2 pt-1.5 border-t border-slate-200/80 flex items-start justify-around gap-2">
+                {chart.bars.map((bar) => (
+                  <div
+                    key={bar.classNo}
+                    className="flex flex-col items-center flex-1 min-w-0 text-center"
+                  >
+                    <span className="text-[11px] font-semibold text-slate-800 leading-tight">
+                      {bar.classNo}반
+                    </span>
+                    {bar.sub && (
+                      <span className="text-[10px] text-slate-500 leading-tight mt-0.5 tabular-nums whitespace-nowrap">
+                        {bar.sub}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,150 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui,
+      Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic",
+      sans-serif;
+    color-scheme: light;
+    --surface-bg: #f6f8fb;
+    --surface-card: #ffffff;
+    --ink-primary: #0f172a;
+    --ink-secondary: #475569;
+    --border-subtle: #e2e8f0;
+    --accent: #3730a3;
+    --accent-bright: #4f46e5;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--surface-bg);
+    color: var(--ink-primary);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native modal dialog containment — inside @layer base so Tailwind utilities override cleanly */
+@layer base {
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    padding: 0;
+    border: 0;
+    max-width: min(95vw, 760px);
+    max-height: 92vh;
+    overflow: visible;
+  }
+
+  dialog::backdrop {
+    background-color: rgb(15 23 42 / 0.55);
+    backdrop-filter: blur(3px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+}
+
+/* Active tab indicator using shape as well as color (WCAG 1.4.1) */
+.cb-tab {
+  position: relative;
+}
+.cb-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0.625rem;
+  inset-block-end: 0;
+  border-block-end: 3px solid #4f46e5;
+  border-radius: 999px 999px 0 0;
+}
+
+/* Accessible sticky stats table */
+.cb-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  border-radius: 0.75rem;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+}
+
+.cb-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+.cb-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  background-color: #f8fafc;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.cb-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 5;
+  background-color: #ffffff;
+  border-right: 1px solid #e2e8f0;
+}
+
+/* Drag & drop highlight */
+.kanban-drop-active {
+  background-color: #eef2ff !important;
+  outline: 2px dashed #4f46e5;
+  outline-offset: -3px;
+}
+
+.student-chip-dragging {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
+
+/* Thin clean scrollbars for kanban columns */
+.kanban-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.kanban-scroll::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 999px;
+}
+.kanban-scroll::-webkit-scrollbar-track {
+  background-color: transparent;
+}
+
+/* Violation pulse subtle border */
+@keyframes violationPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgb(225 29 72 / 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgb(225 29 72 / 0.14);
+  }
+}
+.violation-ring {
+  animation: violationPulse 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .violation-ring {
+    animation: none;
+  }
+}
+
+/* Range input clean style */
+input[type="range"].cb-slider {
+  accent-color: #4f46e5;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}
