@@ -136,7 +136,7 @@ export function ApiKeyModal({
                   className="mt-0.5"
                 />
                 <div>
-                  <div className="font-semibold text-slate-800">세션 전용 (권장)</div>
+                  <div className="font-semibold text-slate-800">이 창에서만 사용 (기본)</div>
                   <div className="text-[10px] text-slate-500">탭을 닫으면 자동 삭제 · 공용 PC 안전</div>
                 </div>
               </label>
@@ -154,7 +154,7 @@ export function ApiKeyModal({
                 />
                 <div>
                   <div className="font-semibold text-slate-800">이 브라우저에 기억</div>
-                  <div className="text-[10px] text-slate-500">개인 PC에서 재입력 없이 유지</div>
+                  <div className="text-[10px] text-slate-500">혼자 쓰는 PC에서만 선택하세요</div>
                 </div>
               </label>
             </div>

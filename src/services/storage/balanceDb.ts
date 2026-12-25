@@ -11,7 +11,7 @@ const DB_VERSION = 1;
 const STORE_SNAPSHOTS = 'snapshots';
 
 const STORAGE_KEY_API = 'class_balance_gemini_api_key';
-const STORAGE_KEY_API_SCOPE = 'class_balance_api_key_scope';
+const STORAGE_KEY_API_SCOPE = 'class_balance_api_key_scope_v2';
 const STORAGE_KEY_MODE = 'class_balance_solver_mode';
 const STORAGE_KEY_DEEP_OPT = 'class_balance_deep_opt';
 const STORAGE_KEY_COLUMN_PRESET = 'class_balance_column_mapping_preset';
@@ -61,9 +61,9 @@ export async function deleteSnapshot(id: string): Promise<void> {
 export function loadSavedApiKeyScope(): ApiKeyStorageScope {
   try {
     const v = localStorage.getItem(STORAGE_KEY_API_SCOPE);
-    return v === 'SESSION' ? 'SESSION' : 'LOCAL';
+    return v === 'LOCAL' ? 'LOCAL' : 'SESSION';
   } catch {
-    return 'LOCAL';
+    return 'SESSION';
   }
 }
 
@@ -71,13 +71,19 @@ export function loadSavedApiKey(): string {
   try {
     const sessionKey = sessionStorage.getItem(STORAGE_KEY_API);
     if (sessionKey) return sessionKey;
-    return localStorage.getItem(STORAGE_KEY_API) ?? '';
+    const localKey = localStorage.getItem(STORAGE_KEY_API) ?? '';
+    if (localKey && loadSavedApiKeyScope() === 'SESSION') {
+      // 예전 기본값으로 계속 남아 있던 키는 현재 창으로 옮기고 지운다.
+      sessionStorage.setItem(STORAGE_KEY_API, localKey);
+      localStorage.removeItem(STORAGE_KEY_API);
+    }
+    return localKey;
   } catch {
     return '';
   }
 }
 
-export function saveApiKey(key: string, scope: ApiKeyStorageScope = 'LOCAL'): void {
+export function saveApiKey(key: string, scope: ApiKeyStorageScope = 'SESSION'): void {
   try {
     const trimmed = key.trim();
     localStorage.setItem(STORAGE_KEY_API_SCOPE, scope);
