@@ -119,46 +119,20 @@ export function ApiKeyModal({
             </button>
           </div>
 
-          {/* 저장 범위 선택 (공용 PC 보안) */}
-          <div className="rounded-xl border border-slate-200 p-3 space-y-2">
-            <div className="text-xs font-semibold text-slate-800">API 키 저장 범위</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              <label
-                className={`flex items-start gap-2 rounded-lg border p-2 cursor-pointer ${
-                  scope === 'SESSION' ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="apiKeyScope"
-                  checked={scope === 'SESSION'}
-                  onChange={() => setScope('SESSION')}
-                  className="mt-0.5"
-                />
-                <div>
-                  <div className="font-semibold text-slate-800">세션 전용 (권장)</div>
-                  <div className="text-[10px] text-slate-500">탭을 닫으면 자동 삭제 · 공용 PC 안전</div>
-                </div>
-              </label>
-              <label
-                className={`flex items-start gap-2 rounded-lg border p-2 cursor-pointer ${
-                  scope === 'LOCAL' ? 'border-indigo-500 bg-indigo-50/70' : 'border-slate-200'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="apiKeyScope"
-                  checked={scope === 'LOCAL'}
-                  onChange={() => setScope('LOCAL')}
-                  className="mt-0.5"
-                />
-                <div>
-                  <div className="font-semibold text-slate-800">이 브라우저에 기억</div>
-                  <div className="text-[10px] text-slate-500">개인 PC에서 재입력 없이 유지</div>
-                </div>
-              </label>
-            </div>
-          </div>
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 p-3">
+            <input
+              type="checkbox"
+              checked={scope === 'SESSION'}
+              onChange={(e) => setScope(e.target.checked ? 'SESSION' : 'LOCAL')}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-600"
+            />
+            <span className="text-xs">
+              <strong className="text-slate-800">공용 PC (창을 닫으면 API 키 자동 삭제)</strong>
+              <span className="mt-0.5 block text-[11px] text-slate-500">
+                체크하지 않으면 이 브라우저에 키를 계속 기억합니다.
+              </span>
+            </span>
+          </label>
 
           <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
             <input
